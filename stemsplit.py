@@ -534,7 +534,7 @@ def remix(staged, fill=(), gate_song_db=None):
                source=report["source"], kind="split", charted=report["charted"], variant_of=base,
                raw_from=base_folder, song_file=report.get("song_file", "song.ogg"),
                original_file=original.name, chart_dir=chart_dir)
-    for key in ("con", "chart_source", "vocals_chart"):
+    for key in ("con", "sng", "chart_source", "vocals_chart"):
         if report.get(key):
             new[key] = report[key]
     name = f"{base_folder} [{label}]"

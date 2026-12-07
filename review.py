@@ -213,23 +213,25 @@ QUEUE = QueueRunner()
 
 
 def list_dirs(path):
-    """Folder browser data: drives when path is empty, otherwise the subfolders of path."""
+    """Folder browser data: drives when path is empty, otherwise the subfolders and .sng files of path."""
     if not path:
         drives = [f"{d}:\\" for d in string.ascii_uppercase if os.path.exists(f"{d}:\\")] if os.name == "nt" else ["/"]
         return {"path": "", "parent": None, "dirs": [{"name": d, "path": d} for d in drives]}
     p = Path(path).expanduser().resolve()
     if not p.is_dir():
         raise ValueError(f"not a folder: {path}")
-    dirs = []
+    dirs, sngs = [], []
     try:
         for child in sorted(p.iterdir(), key=lambda c: c.name.lower()):
             if child.is_dir() and not child.name.startswith((".", "$")):
                 dirs.append({"name": child.name, "path": str(child)})
+            elif child.is_file() and library.is_sng(child):
+                sngs.append({"name": child.name, "path": str(child)})
     except PermissionError:
         pass
     parent = str(p.parent) if p.parent != p else ""
     looks_like_song = stemsplit.song_audio(p) is not None or (p / "song.ini").exists()
-    return {"path": str(p), "parent": parent, "dirs": dirs, "is_song": looks_like_song}
+    return {"path": str(p), "parent": parent, "dirs": dirs, "sngs": sngs, "is_song": looks_like_song}
 
 
 class Handler(http.server.SimpleHTTPRequestHandler):
@@ -356,7 +358,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 lyrics[s["source"]] = chart_lyrics(s.get("chart_dir") or s["source"])
         for source, e in state["songs"].items():
             if e.get("status") in ("committed", "stems") and e.get("needs_vocals"):
-                lyrics[source] = chart_lyrics(e.get("folder") or source)
+                folder = library.sng_work_dir(self.staging, source) if e.get("kind") == "sng" else e.get("folder")
+                lyrics[source] = chart_lyrics(folder or source) if Path(folder or source).is_dir() else ""
         return {"songs": songs, "state": state["songs"], "chart_lyrics": {k: v for k, v in lyrics.items() if v},
                 "cons_text": library.describe_cons(con_counts) if con_counts else "",
                 "skipped_cons": skipped_cons,

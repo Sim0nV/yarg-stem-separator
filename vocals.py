@@ -448,7 +448,7 @@ def _restage(staged, m, charted, chart_dir, extra):
     stems = {p.stem: stemsplit.fit_length(stemsplit.read_audio(p)[0], len(mix), mix.shape[1])
              for p in (staged / "raw").glob("*.ogg")}
     files, report = stemsplit.assemble(mix, sr, stems, charted, stemsplit.chart_spans(chart_dir))
-    keep = ("model", "seconds", "song", "source", "kind", "song_file", "original_file", "con", "chart_source")
+    keep = ("model", "seconds", "song", "source", "kind", "song_file", "original_file", "con", "sng", "chart_source")
     report.update({k: m[k] for k in keep if k in m}, charted=charted, chart_dir=str(chart_dir), **extra)
     for p in staged.glob("*.ogg"):
         if p.name != original.name:
@@ -506,7 +506,7 @@ def remove_vocals(staged):
 
 
 def stage_committed(song_dir, staged, lyrics, source=None, original=None, log=print, credit=None):
-    """Chart vocals for a song committed earlier (or one that came with its own stems), from its vocals.ogg.
+    """Chart vocals for a song committed earlier (or one that came with its own stems), from its vocals track.
 
     Stages the new chart (manifest kind "vocals") with copies of the song's tracks to listen
     to; library.commit_vocals() writes the chart into the song folder. original: the backup
@@ -515,8 +515,6 @@ def stage_committed(song_dir, staged, lyrics, source=None, original=None, log=pr
     if not ok:
         raise ValueError(why)
     song_dir, staged = Path(song_dir), Path(staged)
-    if not (song_dir / "vocals.ogg").exists():
-        raise ValueError("this song has no vocals.ogg to chart the vocals from")
     # Each review track and the song's audio files it's made of: songs that came with their own
     # stems may split drums into drums_1..4 and have a crowd track, which are mixed for listening.
     groups = {yarg: [yarg] for yarg, _, _ in stemsplit.STEM_MAP.values()}
@@ -526,11 +524,14 @@ def stage_committed(song_dir, staged, lyrics, source=None, original=None, log=pr
              if p.is_file() and p.suffix.lower() in stemsplit.AUDIO_EXTS and p.stem.lower() != "original"}
     tracks = {n: [found[f] for f in files if f in found] for n, files in groups.items()}
     tracks = {n: ps for n, ps in tracks.items() if ps}
+    vocal_path = found.get("vocals")  # vocals.ogg, or e.g. vocals.opus in a .sng
+    if vocal_path is None:
+        raise ValueError("this song has no vocals.ogg to chart the vocals from")
     if staged.exists():
         shutil.rmtree(staged)
     staged.mkdir(parents=True)
     try:
-        audio, sr = stemsplit.read_audio(song_dir / "vocals.ogg")
+        audio, sr = stemsplit.read_audio(vocal_path)
         report = chart(audio, sr, lyrics, song_dir, staged / CHART_DIR, log, credit)
         report["source_sha1"] = _sha1(song_dir / report["source_file"])
         log("preparing the review")
@@ -538,7 +539,7 @@ def stage_committed(song_dir, staged, lyrics, source=None, original=None, log=pr
         frames, channels = max(len(x) for x, _ in parts.values()), max(x.shape[1] for x, _ in parts.values())
         for p, (x, rate) in parts.items():
             if rate != sr:
-                raise ValueError(f"{p.name} has a different sample rate from vocals.ogg ({rate} vs {sr} Hz)")
+                raise ValueError(f"{p.name} has a different sample rate from {vocal_path.name} ({rate} vs {sr} Hz)")
         data = {n: sum(stemsplit.fit_length(parts[p][0], frames, channels) for p in ps) for n, ps in tracks.items()}
         mix = sum(data.values())
         mix_db = stemsplit.rms_db(mix)

@@ -197,6 +197,18 @@ it says what can be done:
 The lyrics box starts with the chart's own lyrics when it has some: lyric events in a
 `notes.chart`, or in a `notes.mid` whose vocal track has the words but no notes.
 
+**`.sng` files** (single-file songs) can be opened the same way: pick the `.sng` in the
+folder browser, paste its path, or open a folder that holds just one. It's unpacked into
+`staging/_sng/` to be split or have its vocals charted, and everything above applies, but a
+commit rewrites the `.sng` itself instead of a folder: the stems (or new chart) go into it,
+and the originals (`song.opus.orig`, `notes.chart.orig`, ...) and the commit record are kept
+inside it, so undo gives back a `.sng` with exactly the original contents. A vocals track in
+a `.sng` may be `vocals.opus` as well as `vocals.ogg`. To look inside one by hand:
+
+```bash
+.venv/Scripts/python.exe sngfile.py "<song>.sng" ["<folder to unpack into>"]
+```
+
 ### notes.chart songs
 
 Songs charted in `notes.chart` (Moonscraper / Clone Hero format) are read directly: their

@@ -260,7 +260,7 @@ function renderEntry(source, e) {
       <button class="btn danger" id="act">Undo commit</button>
       <p class="note">Undo moves the CON file back where it was, removes the files the conversion created, and puts the song back in the queue to be split again.</p>`
       : `<p>Committed <b>${esc(e.variant || "")}</b> on ${esc((e.updated || "").replace("T", " "))}. Added:
-      <code>${esc((e.files || []).join(", "))}</code>; the original song audio is kept as a <code>.orig</code> backup.</p>
+      <code>${esc((e.files || []).join(", "))}</code>; the original song audio is kept as a <code>.orig</code> backup${e.kind === "sng" ? " inside the .sng" : ""}.</p>
       <button class="btn danger" id="act">Undo commit</button>
       <p class="note">Undo deletes the added stem files, restores the original song audio, and puts the song back in the queue to be split again.</p>`,
     skipped: `<p>Skipped. The song folder was not changed.</p><button class="btn" id="act">Un-skip (split again on the next queue run)</button>`,
@@ -333,7 +333,7 @@ function decideCard(s, added, songFolder) {
     return `<div class="card">
       <h3>Decide</h3>
       <div class="row"><button class="btn primary" id="commit">Commit the vocal chart</button><button class="btn" id="skip">Discard</button></div>
-      <p class="note">Commit ${chartNote} in <b>${esc(songFolder)}</b>. The audio files aren't touched.
+      <p class="note">Commit ${chartNote} in <b>${esc(songFolder)}</b>${/\.sng$/i.test(songFolder) ? " (the .sng is rewritten with the changes; the originals are kept inside it, so it can be undone)" : ""}. The audio files aren't touched.
         You can take the vocals back out later${lib.state[s.source]?.status === "stems" ? "" : ", and undoing the song's whole commit removes them too"}.</p>
       <div class="status-msg" id="decide-msg"></div>
     </div>`;
@@ -346,7 +346,7 @@ function decideCard(s, added, songFolder) {
           con-backups folder, so YARG doesn't list the song twice. You can undo it later. Skip leaves the CON file untouched.</p>`
         : `<p class="note">Commit adds ${esc(added.join(", "))} to <b>${esc(songFolder)}</b> and replaces ${esc(s.song_file || "song.ogg")}, keeping the original as
           ${esc(s.song_file || "song.ogg")}.orig${vc ? `. It also ${chartNote}` : ""}.
-          You can undo it later. Skip leaves the song folder untouched. Either way, staged files for this song are cleared.</p>`}
+          ${/\.sng$/i.test(songFolder) ? "The .sng is rewritten with these changes, and the originals are kept inside it. " : ""}You can undo it later. Skip leaves the song folder untouched. Either way, staged files for this song are cleared.</p>`}
         <div class="status-msg" id="decide-msg"></div>
       </div>`;
 }
@@ -373,7 +373,7 @@ function render() {
   const flags = s.flags || [];
   const fillable = FILL_ORDER.filter(st => s.charted && s.charted[st] && s.raw.includes("other"));
   const added = s.files.filter(f => !["original", "song"].includes(f));
-  const songFolder = (s.song_dir || s.source || "").split(/[\\/]/).pop();
+  const songFolder = (/\.sng$/i.test(s.source || "") ? s.source : (s.song_dir || s.source || "")).split(/[\\/]/).pop();
 
   $("#main").innerHTML = `
     <h2>${esc(s.song)}</h2>
@@ -831,10 +831,10 @@ async function renderOpen(info = null) {
     open: `<button class="btn primary" id="open-go">Go to this song</button>` }[info?.action] || "";
   $("#main").innerHTML = `
     <h2>Open a song folder</h2>
-    <div class="meta">For one song, wherever it is: it's split if it hasn't been, or, if it came with its own stems including a
-      vocals.ogg but has no vocal part, its vocals can be charted from that vocals.ogg without changing its stems.</div>
+    <div class="meta">For one song, wherever it is (a song folder or a .sng file): it's split if it hasn't been, or, if it came with
+      its own stems including a vocals track but has no vocal part, its vocals can be charted from that track without changing its stems.</div>
     <div class="card">
-      <div class="row"><input type="text" id="open-input" placeholder="Paste a song folder path" value="${esc(info?.source || "")}">
+      <div class="row"><input type="text" id="open-input" placeholder="Paste a song folder or .sng path" value="${esc(info?.source || "")}">
         <button class="btn" id="open-check">Open</button><button class="btn" id="open-browse">Browse…</button></div>
       <div id="browser"></div>
       <div class="status-msg" id="open-msg"></div>
@@ -897,11 +897,14 @@ async function showBrowser(path, onPick, pickSong = false) {
         : " · this looks like a single song folder; pick the folder above it"}</div>
       <div class="list">
         ${d.path ? `<button data-dir="${esc(d.parent)}">⬆ Up</button>` : ""}
-        ${d.dirs.map(x => `<button data-dir="${esc(x.path)}">📁 ${esc(x.name)}</button>`).join("") || `<div class="note" style="padding:6px 10px">No subfolders</div>`}
+        ${d.dirs.map(x => `<button data-dir="${esc(x.path)}">📁 ${esc(x.name)}</button>`).join("")}
+        ${pickSong ? (d.sngs || []).map(x => `<button data-sng="${esc(x.path)}">🎵 ${esc(x.name)}</button>`).join("") : ""}
+        ${d.dirs.length || (pickSong && (d.sngs || []).length) ? "" : `<div class="note" style="padding:6px 10px">No subfolders</div>`}
       </div>
       <div class="row">${d.path ? `<button class="btn primary small" id="use-dir">${pickSong ? "Open this song folder" : "Use this folder"}</button>` : ""}
         <button class="btn small" id="close-browser">Cancel</button></div></div>`;
     box.querySelectorAll("[data-dir]").forEach(b => b.onclick = () => showBrowser(b.dataset.dir, onPick, pickSong));
+    box.querySelectorAll("[data-sng]").forEach(b => b.onclick = () => onPick(b.dataset.sng));
     const use = $("#use-dir"); if (use) use.onclick = () => onPick(d.path);
     $("#close-browser").onclick = () => { box.innerHTML = ""; };
   } catch (err) {
