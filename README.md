@@ -176,6 +176,27 @@ an earlier version) may have a `vocals.ogg` but no vocal part. They're listed un
 out, and undoing the song's whole commit removes them too. Each library scan checks
 committed songs for this.
 
+### Opening one song folder
+
+**📂 Open a song folder** (under Library & splitting) works on a single song, wherever it is
+(it doesn't have to be in a library folder). Browse to the song's folder, or paste its path, and
+it says what can be done:
+
+- **Not split yet** (one `song.ogg`/`.opus`/`.mp3`/`.wav`, no stems): **Split this song now**
+  splits it straight away and puts it under "Ready to review", like a song from the queue.
+  Its chart may have no vocals; then the review page offers to chart them, as above.
+- **Has its own stems, including `vocals.ogg`, but no vocal part** (e.g. a multitrack song
+  whose chart has the words but no vocal notes): **Chart its vocals…** charts them from that
+  `vocals.ogg`. The stems are never changed or split again; committing writes only
+  `notes.mid` and `song.ini`, keeping the originals as `.orig`, and records that in
+  `stemsplit-vocals.json`, so **Remove the charted vocals** puts the folder back as it was.
+  These songs are listed under "Opened folders: vocals to chart".
+- **Already split and charted** (or split and committed here): it says so, or takes you to
+  the song's page.
+
+The lyrics box starts with the chart's own lyrics when it has some: lyric events in a
+`notes.chart`, or in a `notes.mid` whose vocal track has the words but no notes.
+
 ### notes.chart songs
 
 Songs charted in `notes.chart` (Moonscraper / Clone Hero format) are read directly: their

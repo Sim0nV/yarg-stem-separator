@@ -129,16 +129,21 @@ _chart_lyrics = {}
 
 
 def chart_lyrics(song_dir):
-    """The lyric events of a song's notes.chart as text, to start the lyrics box from ("" if none)."""
+    """The lyric events of a song's chart as text, to start the lyrics box from ("" if none).
+
+    A notes.mid only has them when its vocal track has the words but no notes."""
     import chartfile
     path = stemsplit.chart_file(song_dir)
-    if path is None or path.suffix != ".chart":
+    if path is None:
         return ""
     key = (str(path), path.stat().st_mtime_ns)
     if key not in _chart_lyrics:
         try:
-            _chart_lyrics[key] = chartfile.lyrics_text(chartfile.parse(path))
-        except (OSError, ValueError):
+            if path.suffix == ".chart":
+                _chart_lyrics[key] = chartfile.lyrics_text(chartfile.parse(path))
+            else:
+                _chart_lyrics[key] = chartfile.midi_lyrics_text(stemsplit.load_chart(path.parent))
+        except Exception:  # a chart that can't be read just starts the box empty
             _chart_lyrics[key] = ""
     return _chart_lyrics[key]
 
@@ -149,6 +154,7 @@ class QueueRunner:
     def __init__(self):
         self.lock = threading.Lock()
         self.running = False
+        self.single = None  # a song opened on its own that is being split (split_folder)
         self.stop_requested = False
         self.stats = {}
         self.log = collections.deque(maxlen=300)
@@ -157,6 +163,8 @@ class QueueRunner:
         with self.lock:
             if self.running:
                 raise ValueError("splitting is already running")
+            if self.single:
+                raise ValueError(f"wait for {self.single} to finish splitting first")
             if not settings["roots"]:
                 raise ValueError("add a library folder first")
             self.running, self.stop_requested, self.stats = True, False, {}
@@ -173,6 +181,21 @@ class QueueRunner:
             self._log(f"Stopped because of an error: {type(e).__name__}: {e}")
         finally:
             self.running = False
+
+    def split_folder(self, job, staging, path):
+        """Split one song folder now, in a background job; not while the queue is running."""
+        with self.lock:
+            if self.running:
+                raise ValueError("the queue is splitting songs; stop it (or let it finish) first")
+            if self.single:
+                raise ValueError(f"{self.single} is being split already")
+            self.single = Path(path).name
+        try:
+            s = library.load_settings(staging)
+            job["step"] = "splitting"
+            return library.split_folder(staging, path, s["model"], s["auto_variants"], log=self._log)
+        finally:
+            self.single = None
 
     def _log(self, line):
         print(line, flush=True)
@@ -332,7 +355,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             if not s.get("variant_of") and s.get("charted", {}).get("vocals") is False:
                 lyrics[s["source"]] = chart_lyrics(s.get("chart_dir") or s["source"])
         for source, e in state["songs"].items():
-            if e.get("status") == "committed" and e.get("needs_vocals"):
+            if e.get("status") in ("committed", "stems") and e.get("needs_vocals"):
                 lyrics[source] = chart_lyrics(e.get("folder") or source)
         return {"songs": songs, "state": state["songs"], "chart_lyrics": {k: v for k, v in lyrics.items() if v},
                 "cons_text": library.describe_cons(con_counts) if con_counts else "",
@@ -398,6 +421,18 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 return self.send_json({"ok": True, "committed": committed, "errors": errors})
             if action == "settings":
                 return self.send_json({"ok": True, "settings": self.save_settings(body)})
+            if action == "folder/inspect":
+                return self.send_json(library.inspect_folder(self.staging, body.get("path")))
+            if action == "folder/split":
+                path = library.inspect_folder(self.staging, body.get("path"))
+                if path["action"] != "split":
+                    raise ValueError(path["message"])
+                if QUEUE.running or QUEUE.single:
+                    raise ValueError("splitting is already running; wait for it or stop it first")
+                return self.send_json({"job": start_job(lambda job: QUEUE.split_folder(job, self.staging, path["source"]))})
+            if action == "forget":
+                library.forget(self.staging, self.known_source(body.get("source")))
+                return self.send_json({"ok": True})
             if action == "dirs":
                 return self.send_json(list_dirs(body.get("path") or ""))
             if action == "scan":
