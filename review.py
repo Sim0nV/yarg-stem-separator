@@ -182,8 +182,10 @@ class QueueRunner:
         finally:
             self.running = False
 
-    def split_folder(self, job, staging, path):
-        """Split one song folder now, in a background job; not while the queue is running."""
+    def split_folder(self, job, staging, path, again=False):
+        """Split one song folder now, in a background job; not while the queue is running.
+
+        again: a committed song, split again from its original audio (library.resplit)."""
         with self.lock:
             if self.running:
                 raise ValueError("the queue is splitting songs; stop it (or let it finish) first")
@@ -193,6 +195,9 @@ class QueueRunner:
         try:
             s = library.load_settings(staging)
             job["step"] = "splitting"
+            if again:
+                library.resplit(staging, path, s["model"], s["auto_variants"], log=self._log)
+                return path
             return library.split_folder(staging, path, s["model"], s["auto_variants"], log=self._log)
         finally:
             self.single = None
@@ -357,7 +362,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             if not s.get("variant_of") and s.get("charted", {}).get("vocals") is False:
                 lyrics[s["source"]] = chart_lyrics(s.get("chart_dir") or s["source"])
         for source, e in state["songs"].items():
-            if e.get("status") in ("committed", "stems") and e.get("needs_vocals"):
+            if e.get("status") in ("committed", "stems") and (e.get("needs_vocals") or e.get("revocal")):
                 folder = library.sng_work_dir(self.staging, source) if e.get("kind") == "sng" else e.get("folder")
                 lyrics[source] = chart_lyrics(folder or source) if Path(folder or source).is_dir() else ""
         return {"songs": songs, "state": state["songs"], "chart_lyrics": {k: v for k, v in lyrics.items() if v},
@@ -403,8 +408,9 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                     raise ValueError("paste the lyrics first")
                 if len(lyrics) > 50000:
                     raise ValueError("that's too long for one song's lyrics")
+                again = bool(body.get("again"))
                 return self.send_json({"job": start_job(lambda job: library.stage_committed_vocals(
-                    self.staging, source, lyrics, log=lambda step: job.update(step=step)))})
+                    self.staging, source, lyrics, log=lambda step: job.update(step=step), again=again))})
             if action == "vocals/commit":
                 return self.send_json({"ok": True, "record": library.commit_vocals(self.staging, self.staged_folder(body.get("folder")))})
             if action == "vocals/discard":
@@ -433,6 +439,11 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 if QUEUE.running or QUEUE.single:
                     raise ValueError("splitting is already running; wait for it or stop it first")
                 return self.send_json({"job": start_job(lambda job: QUEUE.split_folder(job, self.staging, path["source"]))})
+            if action == "folder/resplit":
+                source = self.known_source(body.get("source"))
+                if QUEUE.running or QUEUE.single:
+                    raise ValueError("splitting is already running; wait for it or stop it first")
+                return self.send_json({"job": start_job(lambda job: QUEUE.split_folder(job, self.staging, source, again=True))})
             if action == "forget":
                 library.forget(self.staging, self.known_source(body.get("source")))
                 return self.send_json({"ok": True})

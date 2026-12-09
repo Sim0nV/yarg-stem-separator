@@ -448,7 +448,8 @@ def _restage(staged, m, charted, chart_dir, extra):
     stems = {p.stem: stemsplit.fit_length(stemsplit.read_audio(p)[0], len(mix), mix.shape[1])
              for p in (staged / "raw").glob("*.ogg")}
     files, report = stemsplit.assemble(mix, sr, stems, charted, stemsplit.chart_spans(chart_dir))
-    keep = ("model", "seconds", "song", "source", "kind", "song_file", "original_file", "con", "sng", "chart_source")
+    keep = ("model", "seconds", "song", "source", "kind", "song_file", "original_file", "con", "sng", "resplit",
+            "chart_source")
     report.update({k: m[k] for k in keep if k in m}, charted=charted, chart_dir=str(chart_dir), **extra)
     for p in staged.glob("*.ogg"):
         if p.name != original.name:

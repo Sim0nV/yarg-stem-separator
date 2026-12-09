@@ -149,12 +149,13 @@ function renderNav() {
   const ownStems = by("stems");
   const benches = lib.songs.filter(s => s.kind === "bench");
   const vocalsTodo = committed.filter(e => (e.needs_vocals && !e.instrumental) || draftFor(e.source));
+  const noVocals = committed.filter(e => e.needs_vocals && !e.instrumental).length;
   reviewOrder = [...flagged, ...clean].map(e => `song:${e.source}`);
   queueRunning = lib.queue_running;
   $("#summary").textContent = (queueRunning ? "Splitting in progress… · " : "") +
     `${split.length} to review (${flagged.length} flagged) · ${committed.length} committed · ` +
     `${skipped.length} skipped · ${pending.length} waiting to split${failed.length ? ` · ${failed.length} failed` : ""}` +
-    (vocalsTodo.length ? ` · ${vocalsTodo.length} committed with no vocals charted` : "");
+    (noVocals ? ` · ${noVocals} committed with no vocals charted` : "");
 
   const songButtons = list => list.map(e => {
     const { base, variants } = groupsFor(e.source);
@@ -170,10 +171,11 @@ function renderNav() {
   $("#songs").innerHTML =
     section("Needs a closer listen", flagged.length, songButtons(flagged)) +
     section("Ready to review", clean.length, songButtons(clean)) +
-    section("Committed, no vocals charted", vocalsTodo.length, simple(vocalsTodo, e => draftFor(e.source)
+    section("Committed: vocals to chart", vocalsTodo.length, simple(vocalsTodo, e => draftFor(e.source)
       ? "♪ vocals charted, waiting for you to commit" : `<span class="warn">♪ has vocals.ogg, no vocal part</span>`)) +
     section("Opened folders: vocals to chart", ownStems.length, simple(ownStems, e => e.vocals_added ? "♪ vocals charted"
-      : draftFor(e.source) ? "♪ vocals charted, waiting for you to commit" : `<span class="warn">♪ has vocals.ogg, no vocal part</span>`)) +
+      : draftFor(e.source) ? "♪ vocals charted, waiting for you to commit"
+      : e.revocal ? "♪ chart has vocals, can chart again" : `<span class="warn">♪ has vocals.ogg, no vocal part</span>`)) +
     section("Failed", failed.length, simple(failed, e => `<span class="warn">${esc(e.error || "")}</span>`)) +
     section("Committed", committed.length, simple(committed, e => esc(e.variant || "")), false) +
     section("Skipped", skipped.length, simple(skipped, () => ""), false) +
@@ -261,8 +263,9 @@ function renderEntry(source, e) {
       <p class="note">Undo moves the CON file back where it was, removes the files the conversion created, and puts the song back in the queue to be split again.</p>`
       : `<p>Committed <b>${esc(e.variant || "")}</b> on ${esc((e.updated || "").replace("T", " "))}. Added:
       <code>${esc((e.files || []).join(", "))}</code>; the original song audio is kept as a <code>.orig</code> backup${e.kind === "sng" ? " inside the .sng" : ""}.</p>
-      <button class="btn danger" id="act">Undo commit</button>
-      <p class="note">Undo deletes the added stem files, restores the original song audio, and puts the song back in the queue to be split again.</p>`,
+      <div class="row"><button class="btn danger" id="act">Undo commit</button><button class="btn" id="resplit">Split the stems again</button></div>
+      <p class="note">Undo deletes the added stem files, restores the original song audio, and puts the song back in the queue to be split again.
+        Splitting again starts from the original song audio and waits for your review; the stems it has now stay until you commit the new split.</p>`,
     skipped: `<p>Skipped. The song folder was not changed.</p><button class="btn" id="act">Un-skip (split again on the next queue run)</button>`,
     failed: `<p class="warn">Splitting failed: ${esc(e.error || "")}</p><button class="btn" id="act">Retry on the next queue run</button>`,
     pending: `<p>Waiting to be split. Run the queue command to process it.</p>`,
@@ -273,6 +276,16 @@ function renderEntry(source, e) {
   $("#main").innerHTML = `<h2>${esc(e.name)}</h2><div class="meta">${esc(source)}</div><div class="card">${actions[e.status] || ""}
     <div class="status-msg" id="msg"></div></div>${["committed", "stems"].includes(e.status) ? committedVocalsCard(source, e) : ""}`;
   if (["committed", "stems"].includes(e.status)) wireVocals({ source, kind: "committed" });
+  const resplit = $("#resplit");
+  if (resplit) resplit.onclick = async () => {
+    resplit.disabled = true;
+    $("#msg").textContent = "Splitting again…"; $("#msg").className = "status-msg";
+    try {
+      const { job } = await api("folder/resplit", { source });
+      await waitJob(job, () => {});
+      await refresh(curKey === `song:${source}` ? `song:${source}` : undefined);
+    } catch (err) { $("#msg").textContent = err.message; $("#msg").className = "status-msg err"; resplit.disabled = false; }
+  };
   const act = $("#act");
   if (!act) return;
   act.onclick = async () => {
@@ -333,15 +346,18 @@ function decideCard(s, added, songFolder) {
     return `<div class="card">
       <h3>Decide</h3>
       <div class="row"><button class="btn primary" id="commit">Commit the vocal chart</button><button class="btn" id="skip">Discard</button></div>
-      <p class="note">Commit ${chartNote} in <b>${esc(songFolder)}</b>${/\.sng$/i.test(songFolder) ? " (the .sng is rewritten with the changes; the originals are kept inside it, so it can be undone)" : ""}. The audio files aren't touched.
+      <p class="note">${lib.state[s.source]?.revocal || lib.state[s.source]?.vocals_added ? "Its chart already has a vocal part: this one replaces it. " : ""}Commit ${chartNote} in <b>${esc(songFolder)}</b>${/\.sng$/i.test(songFolder) ? " (the .sng is rewritten with the changes; the originals are kept inside it, so it can be undone)" : ""}. The audio files aren't touched.
         You can take the vocals back out later${lib.state[s.source]?.status === "stems" ? "" : ", and undoing the song's whole commit removes them too"}.</p>
       <div class="status-msg" id="decide-msg"></div>
     </div>`;
   }
   return `<div class="card">
         <h3>Decide</h3>
-        <div class="row"><button class="btn primary" id="commit">Commit this version</button><button class="btn" id="skip">Skip song</button></div>
-        ${s.con ? `<p class="note">This song came from the CON file <b>${esc(songFolder)}</b>. Commit creates the folder
+        <div class="row"><button class="btn primary" id="commit">Commit this version</button><button class="btn" id="skip">${s.resplit ? "Keep the stems it has" : "Skip song"}</button></div>
+        ${s.resplit ? `<p class="note">This song was committed before and has been split again from its original audio. Commit swaps
+          the stems in <b>${esc(songFolder)}</b> for ${esc(added.join(", "))}${vc ? `, and ${chartNote}` : ""}; the original song audio stays kept as
+          ${esc(s.song_file || "song.ogg")}.orig, so undoing the commit still gives back the original song. “Keep the stems it has” leaves the song folder as it is.</p>`
+        : s.con ? `<p class="note">This song came from the CON file <b>${esc(songFolder)}</b>. Commit creates the folder
           <b>${esc(s.con.folder_name)}</b> next to it (stems, chart, song.ini and album art) and moves the CON file to the
           con-backups folder, so YARG doesn't list the song twice. You can undo it later. Skip leaves the CON file untouched.</p>`
         : `<p class="note">Commit adds ${esc(added.join(", "))} to <b>${esc(songFolder)}</b> and replaces ${esc(s.song_file || "song.ogg")}, keeping the original as
@@ -456,7 +472,18 @@ function committedVocalsCard(source, e) {
     return `<div class="card vocals"><b>Vocals charted from your lyrics</b>
       <p style="margin:4px 0 8px">${e.status === "stems" ? "Charted from the song's own vocals.ogg; its audio files weren't changed."
         : "Added after the song was committed."} The song's own chart files are kept as <code>.orig</code>.</p>
-      <button class="btn danger" id="vocals-undo">Remove the charted vocals</button><div class="status-msg" id="vocals-msg"></div></div>`;
+      <div class="row"><button class="btn" id="lyrics-show" ${lib.vocals?.ok ? "" : "disabled"}>Chart the vocals again…</button>
+        <button class="btn danger" id="vocals-undo">Remove the charted vocals</button></div>
+      ${lyricsForm(source, e.lyrics)}</div>`;
+  }
+  if (!e.needs_vocals && e.revocal) {
+    return `<div class="card vocals"><b>Its chart already has vocals</b>
+      <p style="margin:4px 0 8px">You can chart them again from lyrics and its vocals track; you can listen and check them before
+        anything in the song folder changes. Committing replaces the vocal part it has now, and the song's own chart is kept as
+        <code>.orig</code>, so you can take the new vocals back out.</p>
+      ${lib.vocals?.ok ? "" : `<p class="note warn">${esc(lib.vocals?.why || "Vocal charting isn't available on this setup.")}</p>`}
+      <div class="row"><button class="btn" id="lyrics-show" ${lib.vocals?.ok ? "" : "disabled"}>Chart the vocals again…</button></div>
+      ${lyricsForm(source, e.lyrics)}</div>`;
   }
   if (!e.needs_vocals) return "";
   if (e.instrumental) {
@@ -547,7 +574,10 @@ function wireVocals(s) {
     const lyrics = $("#lyrics").value;
     if (!lyrics.trim()) return msg("Paste the lyrics first.", true);
     if (s.kind === "split") run("vocals", { folder: s.folder, lyrics }, "Charting vocals");
-    else run("vocals/committed", { source: s.source, lyrics }, "Charting vocals");
+    else {
+      const e = lib.state[s.source] || {};
+      run("vocals/committed", { source: s.source, lyrics, again: !!(e.vocals_added || e.revocal) }, "Charting vocals");
+    }
   };
   const remove = $("#vocals-remove");
   if (remove) remove.onclick = () => confirm("Remove the generated vocals? The vocals go back into song.ogg.") &&
@@ -828,11 +858,15 @@ async function renderOpen(info = null) {
   if (openPath === null) { try { openPath = localStorage.getItem("open-path") || ""; } catch { openPath = ""; } }
   const button = { split: `<button class="btn primary" id="open-go">Split this song now</button>`,
     vocals: `<button class="btn primary" id="open-go">Chart its vocals…</button>`,
-    open: `<button class="btn primary" id="open-go">Go to this song</button>` }[info?.action] || "";
+    open: `<button class="btn primary" id="open-go">Go to this song</button>`,
+    retry: (info?.retry?.split ? `<button class="btn primary" id="open-resplit">Split the stems again</button>` : "") +
+      (info?.retry?.vocals ? `<button class="btn primary" id="open-revocal" ${lib.vocals?.ok ? "" : "disabled"}>Chart the vocals again…</button>` : "") +
+      `<button class="btn" id="open-go">Go to this song</button>` }[info?.action] || "";
   $("#main").innerHTML = `
     <h2>Open a song folder</h2>
     <div class="meta">For one song, wherever it is (a song folder or a .sng file): it's split if it hasn't been, or, if it came with
-      its own stems including a vocals track but has no vocal part, its vocals can be charted from that track without changing its stems.</div>
+      its own stems including a vocals track but has no vocal part, its vocals can be charted from that track without changing its stems.
+      A song that's already split and charted can have its stems split again or its vocals charted again.</div>
     <div class="card">
       <div class="row"><input type="text" id="open-input" placeholder="Paste a song folder or .sng path" value="${esc(info?.source || "")}">
         <button class="btn" id="open-check">Open</button><button class="btn" id="open-browse">Browse…</button></div>
@@ -844,7 +878,9 @@ async function renderOpen(info = null) {
       <p style="margin:4px 0 8px">${esc(info.message)}</p>
       ${info.action === "split" ? `<p class="note">Takes about ${fmtMinutes(setup?.device?.minutes_per_song || 0.75)}; then it's waiting
         for you under “Ready to review”, like a song from the queue. Nothing in the song folder changes until you commit.</p>` : ""}
-      ${info.action === "vocals" && !lib.vocals?.ok ? `<p class="note warn">${esc(lib.vocals?.why || "Vocal charting isn't available on this setup.")}</p>` : ""}
+      ${info.retry?.split ? `<p class="note">Splitting again takes about ${fmtMinutes(setup?.device?.minutes_per_song || 0.75)}; then it's waiting
+        for you under “Ready to review”. Nothing in the song folder changes until you commit.</p>` : ""}
+      ${(info.action === "vocals" || info.retry?.vocals) && !lib.vocals?.ok ? `<p class="note warn">${esc(lib.vocals?.why || "Vocal charting isn't available on this setup.")}</p>` : ""}
       <div class="row">${button}</div>
       <div class="status-msg" id="go-msg"></div></div>` : ""}`;
   const msg = (id, text, err) => { const m = $(id); if (m) { m.textContent = text; m.className = `status-msg${err ? " err" : ""}`; } };
@@ -862,6 +898,18 @@ async function renderOpen(info = null) {
   $("#open-check").onclick = () => check($("#open-input").value.trim());
   $("#open-input").onkeydown = e => { if (e.key === "Enter") check(e.target.value.trim()); };
   $("#open-browse").onclick = () => showBrowser($("#open-input").value.trim() || openPath || st.roots?.[0] || "", check, true);
+  const resplit = $("#open-resplit");
+  if (resplit) resplit.onclick = async () => {
+    document.querySelectorAll("#open-resplit, #open-revocal, #open-go").forEach(b => b.disabled = true);
+    msg("#go-msg", "Splitting again…");
+    try {
+      const { job } = await api("folder/resplit", { source: info.source });
+      await waitJob(job, () => {});
+      await refresh(curKey === "open" ? `song:${info.source}` : undefined);
+    } catch (err) { msg("#go-msg", err.message, true); document.querySelectorAll("#open-resplit, #open-revocal, #open-go").forEach(b => b.disabled = false); }
+  };
+  const revocal = $("#open-revocal");
+  if (revocal) revocal.onclick = () => { selectByKey(`song:${info.source}`); $("#lyrics-show")?.click(); };
   const go = $("#open-go");
   if (!go) return;
   if (info.action === "vocals" && !lib.vocals?.ok) go.disabled = true;
