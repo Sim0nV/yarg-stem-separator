@@ -128,9 +128,13 @@ def to_16k_mono(audio, sr):
 
 def align(x, lines, dev):
     """Force-align lyric lines to 16 kHz vocal audio. Returns per line: [{word, start, end, chars, score}]."""
+    return align_emissions(*emissions(x, dev), lines)
+
+
+def emissions(x, dev):
+    """(log-probabilities per frame and label, frames per second, {label: index}) for 16 kHz audio."""
     import torch
     import torchaudio
-    import torchaudio.functional as F
 
     bundle = getattr(torchaudio.pipelines, ALIGN_BUNDLE)
     model = bundle.get_model(dl_kwargs={"model_dir": str(stemsplit.MODELS_DIR),
@@ -150,6 +154,13 @@ def align(x, lines, dev):
     em = torch.log_softmax(torch.cat(ems), dim=-1)
     em = torch.cat([em, torch.zeros(len(em), 1)], dim=1)  # "*" matches anything at no cost
     fps = em.shape[0] / (len(x) / SR)
+    return em, fps, dic
+
+
+def align_emissions(em, fps, dic, lines):
+    """align() from emissions(): the most likely place for every letter of the lyrics."""
+    import torch
+    import torchaudio.functional as F
 
     tokens, owner = [], []  # a "*" token between lines soaks up ad-libs and backing vocals
     for li, words in enumerate(lines):
