@@ -751,7 +751,7 @@ async function renderSetup() {
       </div>
       <div class="status-msg" id="scan-msg"></div>
       <div id="q-status"></div>
-      ${lib.cons_text ? `<p class="note">CON files found: ${esc(lib.cons_text)}. Encrypted CON audio is never decrypted.</p>` : ""}
+      ${lib.cons_text ? `<p class="note">CONs found (files and extracted folders): ${esc(lib.cons_text)}. Encrypted CON audio is never decrypted.</p>` : ""}
       ${(lib.skipped_cons || []).length ? `<details class="note"><summary style="text-transform:none;letter-spacing:0">Show the ${lib.skipped_cons.length} skipped CON file${lib.skipped_cons.length === 1 ? "" : "s"}</summary>
         <table style="margin-top:6px"><thead><tr><th>Song</th><th>Why it was skipped</th><th>File</th></tr></thead><tbody>
         ${lib.skipped_cons.map(c => `<tr><td>${esc(c.song)}</td><td>${esc(c.reason)}</td><td><code title="${esc(c.file)}">${esc(c.file.split(/[\\/]/).pop())}</code></td></tr>`).join("")}
@@ -792,7 +792,7 @@ async function renderSetup() {
       msg("#scan-msg", `${r.found} song${r.found === 1 ? "" : "s"} with a single song audio file; ${r.todo} still to split` +
         (r.todo ? ` (about ${fmtMinutes(r.todo * (setup.device.minutes_per_song || 0.75))}).` : ".") +
         (r.held_text ? ` Not splitting: ${r.held_text}.` : "") +
-        (r.cons_text ? ` CON files: ${r.cons_text}.` : ""));
+        (r.cons_text ? ` CONs (files and extracted folders): ${r.cons_text}.` : ""));
       refresh();
     } catch (err) { msg("#scan-msg", err.message, true); }
   };

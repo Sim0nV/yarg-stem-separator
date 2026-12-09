@@ -132,10 +132,15 @@ def con_work_dir(staging):
 
 
 def find_cons(roots):
-    """Rock Band CON packages under roots (detected by their file header, not their name)."""
+    """Rock Band CON packages under roots (detected by their file header, not their name), and
+    extracted CONs: folders holding songs/songs.dta (their folder is yielded, and not looked into)."""
     for root in map(Path, roots):
         for dirpath, dirnames, filenames in os.walk(root):
             dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+            if any(d.lower() == "songs" for d in dirnames) and con.is_rb_folder(dirpath):
+                dirnames[:] = []
+                yield Path(dirpath).resolve()
+                continue
             for f in filenames:
                 p = Path(dirpath) / f
                 if p.suffix.lower() in NOT_CON_EXTS or f.lower() == "desktop.ini":
@@ -161,6 +166,37 @@ def find_songs(roots):
             song_dir = Path(dirpath).resolve()
             if not stemsplit.existing_stems(song_dir):
                 yield song_dir
+
+
+def find_sngs(roots):
+    """.sng packages under roots holding a single song audio file and a chart, with no stems yet
+    (and no song.<ext>.orig: committed here already). Only each package's file index is read."""
+    for root in map(Path, roots):
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+            for f in filenames:
+                if not f.lower().endswith(".sng"):
+                    continue
+                path = Path(dirpath) / f
+                try:
+                    names = {n.lower() for n in sngfile.file_names(path)}
+                except (OSError, ValueError, IndexError, UnicodeError):
+                    continue
+                stems = any(Path(n).suffix in stemsplit.AUDIO_EXTS and Path(n).stem in stemsplit.STEM_FILE_NAMES
+                            for n in names)
+                backup = any(n.startswith("song.") and n.endswith(".orig") for n in names)
+                if (any(f"song{ext}" in names for ext in stemsplit.SONG_EXTS) and not stems and not backup
+                        and names & set(stemsplit.CHART_NAMES)):
+                    yield path.resolve()
+
+
+def _con_stat(path):
+    """(size, mtime) a CON is re-inspected on: of the file, or of every file in an extracted CON."""
+    if path.is_dir():
+        sts = [p.stat() for p in path.rglob("*") if p.is_file()]
+        return sum(st.st_size for st in sts), int(max((st.st_mtime for st in sts), default=0))
+    st = path.stat()
+    return st.st_size, int(st.st_mtime)
 
 
 # ---------------------------------------------------------------- .sng packages
@@ -230,10 +266,10 @@ def scan(roots, staging, retry_failed=False):
     {status: [names]} for found songs that won't be split, e.g. ones you skipped)."""
     sync_staged(staging)
     found = list(find_songs(roots))
+    sngs = list(find_sngs(roots))
     cons = {}
     for path in find_cons(roots):  # inspect each CON once; re-inspect only if the file changes
-        st = path.stat()
-        cons[str(path)] = (st.st_size, int(st.st_mtime))
+        cons[str(path)] = _con_stat(path)
     with edit_state(staging) as state:
         cache = state.setdefault("cons", {})
     for key, (size, mtime) in cons.items():
@@ -246,6 +282,9 @@ def scan(roots, staging, retry_failed=False):
         for song_dir in found:
             if str(song_dir) not in state["songs"]:
                 set_song(state, song_dir, status="pending")
+        for sng in sngs:
+            if str(sng) not in state["songs"]:
+                set_song(state, sng, status="pending", kind="sng", name=sng.stem)
         for key, info in state["cons"].items():
             con_counts[info["status"]] = con_counts.get(info["status"], 0) + 1
             if info["status"] == "convertible" and key not in state["songs"]:
@@ -253,14 +292,15 @@ def scan(roots, staging, retry_failed=False):
         todo = [Path(s) for s, e in state["songs"].items()
                 if e["status"] == "pending" or (retry_failed and e["status"] == "failed")]
         # Found this time but not going to be split: say why, so the count isn't a mystery.
-        found_keys = [str(d) for d in found] + [k for k, v in state["cons"].items() if v["status"] == "convertible"]
+        found_keys = ([str(d) for d in found + sngs]
+                      + [k for k, v in state["cons"].items() if v["status"] == "convertible"])
         held = {}
         for key in found_keys:
             e = state["songs"].get(key, {})
             if e.get("status") in ("skipped", "split", "failed") and Path(key) not in todo:
                 held.setdefault(e["status"], []).append(e.get("name", Path(key).name))
-    todo = [s for s in todo if (s.is_file() if str(s) in cons or is_sng(s) else stemsplit.song_audio(s))]
-    return len(found) + con_counts.get("convertible", 0), todo, con_counts, held
+    todo = [s for s in todo if (s.exists() if str(s) in cons else s.is_file() if is_sng(s) else stemsplit.song_audio(s))]
+    return len(found) + len(sngs) + con_counts.get("convertible", 0), todo, con_counts, held
 
 
 def describe_held(held):
@@ -315,7 +355,7 @@ def run_queue(roots, staging, model=stemsplit.DEFAULT_MODEL, retry_failed=False,
     if held:
         log("Not splitting: " + describe_held(held))
     if con_counts:
-        log("CON files: " + describe_cons(con_counts))
+        log("CONs (files and extracted folders): " + describe_cons(con_counts))
     stats = {"total": len(todo), "done": 0, "flagged": 0, "failed": 0, "current": None, "eta_min": None}
     t0 = time.time()
     for i, song_dir in enumerate(todo, 1):
@@ -421,6 +461,12 @@ def commit_ready(staging):
 # ---------------------------------------------------------------- commit / skip / undo
 
 def _sha1(path):
+    """SHA-1 of a file; for a folder (an extracted CON), of every file's name and contents."""
+    if Path(path).is_dir():
+        h = hashlib.sha1()
+        for p in sorted(q for q in Path(path).rglob("*") if q.is_file()):
+            h.update(p.relative_to(path).as_posix().lower().encode() + b"\0" + _sha1(p).encode())
+        return h.hexdigest()
     h = hashlib.sha1()
     with open(path, "rb") as f:
         for chunk in iter(lambda: f.read(1 << 20), b""):
@@ -552,13 +598,13 @@ def _commit_con(staging, staged, m):
     info = m["con"]
     con_path = Path(info["path"])
     work = Path(info["work_dir"])
-    if not con_path.is_file():
+    if not con_path.exists():
         raise ValueError(f"{con_path.name} no longer exists")
     if _sha1(con_path) != info["sha1"]:
         raise ValueError(f"{con_path.name} has changed since it was split; re-split it first")
     target = con_path.parent / info["folder_name"]
-    # A CON with no extension is often named exactly "Artist - Title", so the folder's name is the CON's own:
-    # that's fine, as the CON is moved out of the way before the folder takes its place.
+    # A CON with no extension (or an extracted CON folder) is often named exactly "Artist - Title":
+    # that's fine, as the CON is moved out of the way before the new folder takes its place.
     if target.exists() and not target.samefile(con_path):
         raise ValueError(f"a folder named \"{target.name}\" already exists next to the CON file")
     building = target.with_name(target.name + TMP_SUFFIX)
@@ -600,12 +646,12 @@ def _commit_con(staging, staged, m):
 
 def _undo_con(staging, folder, record):
     original, backup = Path(record["con"]["original"]), Path(record["con"]["backup"])
-    # the folder took the CON's own name (an extensionless CON named "Artist - Title"): it must go first
+    # the folder took the CON's own name (an extensionless CON or extracted folder named "Artist - Title"): it must go first
     in_place = original.exists() and original.samefile(folder)
     if original.exists() and not in_place:
         raise ValueError(f"{original.name} already exists again in the library; not overwriting it")
-    if not backup.is_file():
-        raise ValueError(f"the backed-up CON file is missing: {backup}")
+    if not backup.exists():  # a file, or a folder for an extracted CON
+        raise ValueError(f"the backed-up CON is missing: {backup}")
     # the folder came from the CON, so chart backups from adding vocals later go too
     ours = {n for n in record["files"] + [b for b in record.get("chart_backups", {}).values() if b.endswith(".orig")]
             if Path(n).name == n} | {RECORD_NAME}
@@ -613,7 +659,7 @@ def _undo_con(staging, folder, record):
         extra = sorted(p.name for p in folder.iterdir() if p.name not in ours)
         if extra:
             raise ValueError(f"{folder.name} has files added since the commit ({', '.join(extra)}); move them out "
-                             "first, as the CON file goes back in the folder's place")
+                             "first, as the CON goes back in the folder's place")
     else:
         shutil.move(str(backup), str(original))
     for name in ours - {RECORD_NAME}:
