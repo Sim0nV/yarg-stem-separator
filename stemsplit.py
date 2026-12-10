@@ -9,7 +9,7 @@ Usage:
   python stemsplit.py split <song folder>... [--model NAME] [--staging DIR]
   python stemsplit.py bench <multitrack song folder>... [--model NAME]
   python stemsplit.py queue <library folder>... [--retry-failed] [--limit N]
-  python stemsplit.py remix <staging folder> [--fill guitar,piano] [--gate-song [DB]]
+  python stemsplit.py remix <staging folder> [--fill guitar,piano] [--gate-song [DB]] [--backing-vocals]
   python stemsplit.py undo <song folder>...
 """
 
@@ -33,6 +33,11 @@ MODELS_DIR = ROOT / "models"
 STAGING_DIR = ROOT / "staging"
 DEFAULT_MODEL = "BS-Roformer-SW.ckpt"
 MODEL_SR = 44100
+# Lead/backing ("karaoke") model, run on the vocal stem only when a backing-vocals variant is built.
+BACKING_MODEL = "mel_band_roformer_karaoke_becruily.ckpt"
+# Overlapping windows per chunk for that model: 2 is ~3x faster than the default 8 and sounds the same
+# (28 dB SDR between the two on a test song).
+BACKING_OVERLAP = 2
 
 # model stem name -> (YARG file name, song.ini difficulty tags, notes.mid track names)
 STEM_MAP = {
@@ -512,8 +517,46 @@ def split_song(song_dir, model=DEFAULT_MODEL, staging=STAGING_DIR, source=None, 
     return name, report
 
 
-def remix(staged, fill=(), gate_song_db=None):
-    """Build a variant of a staged song from its raw model outputs. Returns the new folder name."""
+LEAD, BACKING = "vocals_lead", "vocals_backing"  # raw/ file names of the lead/backing split
+
+
+def split_backing(vocals, sr, raw_dir=None):
+    """Split a vocal stem into (lead, backing) with BACKING_MODEL; backing is vocals minus lead.
+
+    With raw_dir, the result is cached there as vocals_lead.ogg / vocals_backing.ogg and reused."""
+    paths = [Path(raw_dir) / f"{n}.ogg" for n in (LEAD, BACKING)] if raw_dir else []
+    if paths and all(p.exists() for p in paths):
+        return tuple(fit_length(read_audio(p)[0], len(vocals), vocals.shape[1]) for p in paths)
+    mi = get_separator(BACKING_MODEL).model_instance
+    if hasattr(mi, "overlap"):
+        mi.overlap = BACKING_OVERLAP
+    try:
+        out = separate(vocals, sr, BACKING_MODEL)
+    finally:
+        _separators.pop(BACKING_MODEL, None)  # rarely used: don't keep a second model in (GPU) memory
+        del mi
+        try:
+            import torch
+            torch.cuda.empty_cache()
+        except Exception:
+            pass
+    # Karaoke models name the lead "vocals" (the rest is "instrumental"); fall back to any vocal-ish name.
+    key = next((k for k in ("vocals", "lead vocals", "lead") if k in out),
+               next((k for k in out if "vocal" in k and "back" not in k and "instr" not in k), None))
+    if key is None:
+        raise ValueError(f"the backing-vocals model gave no lead output (got {', '.join(out)})")
+    lead = out[key]
+    backing = vocals - lead  # exact: lead + backing is the vocal stem
+    for p, data in zip(paths, (lead, backing)):
+        write_ogg(p, data, sr)
+    return lead, backing
+
+
+def remix(staged, fill=(), gate_song_db=None, backing=False):
+    """Build a variant of a staged song from its raw model outputs. Returns the new folder name.
+
+    backing: split the vocal stem into lead and backing vocals; vocals.ogg keeps only the lead,
+    and the backing vocals go to song.ogg (so they keep playing when the singer misses)."""
     staged = Path(staged)
     report = read_manifest(staged)
     base_folder = report.get("raw_from") or staged.name
@@ -521,6 +564,12 @@ def remix(staged, fill=(), gate_song_db=None):
     original = staged / report.get("original_file", "original.ogg")
     mix, sr = read_audio(original)
     stems = {p.stem: fit_length(read_audio(p)[0], len(mix), mix.shape[1]) for p in raw_dir.glob("*.ogg")}
+    if backing:
+        if not report["charted"].get("vocals") or "vocals" not in stems:
+            raise ValueError("this song has no charted vocal stem to split the backing vocals from")
+        whole = stems["vocals"]
+        stems[LEAD], stems[BACKING] = split_backing(whole, sr, raw_dir)
+        stems["vocals"] = stems[LEAD]
     chart_dir = report.get("chart_dir", report["source"])
     files, new = assemble(mix, sr, stems, report["charted"], chart_spans(chart_dir), list(fill), gate_song_db)
     parts = []
@@ -528,6 +577,12 @@ def remix(staged, fill=(), gate_song_db=None):
         parts.append("+".join({"piano": "keys"}.get(s, s) for s in fill) + " from other")
     if gate_song_db is not None:
         parts.append("song gated" + ("" if gate_song_db == -15 else f" {gate_song_db:g} dB"))
+    if backing:
+        parts.append("backing vocals in song")
+        if new["stems"]["vocals"].get("kept"):
+            new["stems"]["vocals"]["reason"] = "lead vocals only; backing vocals moved to song.ogg"
+        new["activity"]["raw/vocals"] = activity(whole, mix, sr)  # the raw file is still the whole vocal stem
+        new["backing_model"] = BACKING_MODEL
     label = ", ".join(parts) or "plain"
     base = report.get("variant_of", report["song"])
     new.update(model=report["model"], seconds=report["seconds"], song=f"{base} [{label}]", variant=label,
@@ -559,10 +614,10 @@ def cmd_split(args):
 def cmd_remix(args):
     """Re-assemble a staged song from its saved raw model outputs (no re-separation)."""
     fill = [s.strip() for s in args.fill.split(",") if s.strip()]
-    if not fill and args.gate_song is None:
-        sys.exit("remix: give --fill and/or --gate-song")
+    if not fill and args.gate_song is None and not args.backing_vocals:
+        sys.exit("remix: give --fill, --gate-song and/or --backing-vocals")
     for staged in map(Path, args.staged):
-        name = remix(staged, fill, args.gate_song)
+        name = remix(staged, fill, args.gate_song, args.backing_vocals)
         print(f"Remixed {name}")
         print_report(read_manifest(staged.parent / name))
 
@@ -624,6 +679,9 @@ def main():
     p.add_argument("--gate-song", type=float, nargs="?", const=-15.0, default=None, metavar="DB",
                    help="gate song.ogg: only sounds within DB of the mix pass (default -15); "
                         "the removed echoes go to the instrument stems")
+    p.add_argument("--backing-vocals", action="store_true",
+                   help="split the vocal stem into lead and backing; vocals.ogg keeps the lead, "
+                        "the backing vocals go to song.ogg")
     for name in ("split", "bench"):
         p = sub.add_parser(name)
         p.add_argument("songs", nargs="+")

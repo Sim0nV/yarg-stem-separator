@@ -126,6 +126,11 @@ have). For AMD cards, the ROCm driver must already be installed (AMD supports Ub
   audio while it's charted (for processed guitars and synth keys). *Gate song.ogg*
   mutes leftover echoes and moves them into the instruments (full mix unchanged); don't
   use it when song.ogg holds real uncharted music.
+  *Backing vocals into song.ogg* (optional, for songs with charted vocals) splits the vocal
+  stem into lead and backing vocals with a second model (`mel_band_roformer_karaoke_becruily`,
+  a one-time 1.7 GB download). vocals.ogg keeps only the lead singer and the harmonies move
+  to song.ogg, so they keep playing when you miss. Doubled leads and close harmonies don't
+  always split cleanly: check *vocals: lead* and *vocals: backing* under Raw model outputs.
 - **Commit this version** (the plain split or any variant) adds the stems to the song folder,
   renames the original audio to `song.<ext>.orig` (e.g. `song.mp3.orig`), and writes `stemsplit-commit.json` listing
   what was added. **Skip song** leaves the folder untouched. Both clear that song's
@@ -271,6 +276,7 @@ page does is also available from the command line (on Linux use `.venv/bin/pytho
 .venv/Scripts/python.exe stemsplit.py queue "D:/Games/YARG"             # split all new songs
 .venv/Scripts/python.exe stemsplit.py split "<song folder>"             # one song, no queue
 .venv/Scripts/python.exe stemsplit.py remix "staging/<song>" --fill guitar,piano --gate-song
+.venv/Scripts/python.exe stemsplit.py remix "staging/<song>" --backing-vocals  # lead-only vocals.ogg
 .venv/Scripts/python.exe stemsplit.py undo "<song folder>"
 .venv/Scripts/python.exe stemsplit.py bench "<folder that already has real stems>"
 ```

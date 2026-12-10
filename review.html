@@ -102,7 +102,8 @@ const ORDER = ["vocals", "guitar", "rhythm", "drums", "keys", "song"];
 const LABELS = { vocals: "Vocals", guitar: "Guitar", rhythm: "Rhythm / bass", drums: "Drums", keys: "Keys", song: "Song (everything else)" };
 const STEM_OF = { vocals: "vocals", guitar: "guitar", rhythm: "bass", drums: "drums", keys: "piano", song: "other" };
 const FILE_OF = Object.fromEntries(Object.entries(STEM_OF).map(([f, s]) => [s, f]));
-const RAW_ORDER = ["vocals", "guitar", "bass", "drums", "piano", "other"];
+const RAW_ORDER = ["vocals", "vocals_lead", "vocals_backing", "guitar", "bass", "drums", "piano", "other"];
+const RAW_LABEL = { other: "other (unclassified)", vocals_lead: "vocals: lead", vocals_backing: "vocals: backing" };
 const FILL_ORDER = ["guitar", "piano", "bass", "vocals", "drums"];  // priority where charted sections overlap
 const FILL_LABEL = { guitar: "Guitar", piano: "Keys", bass: "Bass", vocals: "Vocals", drums: "Drums" };
 
@@ -357,10 +358,11 @@ function render() {
     return trackRow(name, LABELS[name], status, info, "split", chart[name], act[name]);
   }).join("");
   const rawRows = RAW_ORDER.filter(n => s.raw.includes(n)).map(n =>
-    trackRow(n, n === "other" ? "other (unclassified)" : n, "", "", "raw", chart[FILE_OF[n]], act[`raw/${n}`])).join("");
+    trackRow(n, RAW_LABEL[n] || n, "", "", "raw", chart[FILE_OF[n.replace(/_(lead|backing)$/, "")]], act[`raw/${n}`])).join("");
   const hasGuitar = s.files.includes("guitar");
   const flags = s.flags || [];
   const fillable = FILL_ORDER.filter(st => s.charted && s.charted[st] && s.raw.includes("other"));
+  const canSplitBacking = !!(s.charted?.vocals && s.raw.includes("vocals") && s.files.includes("vocals"));
   const added = s.files.filter(f => !["original", "song"].includes(f));
   const songFolder = (s.song_dir || s.source || "").split(/[\\/]/).pop();
 
@@ -397,6 +399,8 @@ function render() {
         <input type="range" id="gate-db" min="-30" max="-5" step="1" value="-15" aria-label="Gate threshold" style="width:120px; vertical-align:middle">
         <span class="note" id="gate-val">-15 dB</span>
         <div class="note" style="margin:4px 0 8px">Mutes leftover echoes in song.ogg; only sounds within this level of the mix pass. Removed echoes go to the instruments, so the full mix is unchanged. Avoid on songs whose song.ogg holds real uncharted music.</div>
+        ${canSplitBacking ? `<label class="opt"><input type="checkbox" id="backing"> Backing vocals into song.ogg</label>
+        <div class="note" style="margin:4px 0 8px">Splits the vocal stem into lead and backing vocals with a second model (a one-time 1.7 GB download). vocals.ogg keeps the lead singer; harmonies and backing vocals move to song.ogg, so they keep playing when you miss. Doubled leads and close harmonies don't always split cleanly: listen to “vocals: lead” and “vocals: backing” under Raw model outputs.</div>` : ""}
         <button class="btn" id="build">Build variant</button>
         <div class="status-msg" id="build-msg"></div>
       </div>
@@ -579,11 +583,14 @@ function wireDecisions(s) {
   $("#build").onclick = async () => {
     const fill = FILL_ORDER.filter(st => $(`[data-fill="${st}"]`)?.checked);
     const gate = $("#gate").checked ? +$("#gate-db").value : null;
-    if (!fill.length && gate === null) return msg("#build-msg", "Tick at least one option.", true);
+    const backing = !!$("#backing")?.checked;
+    if (!fill.length && gate === null && !backing) return msg("#build-msg", "Tick at least one option.", true);
     $("#build").disabled = true;
-    msg("#build-msg", "Building… this takes up to a minute (the gate takes longest).");
+    msg("#build-msg", backing && !s.raw.includes("vocals_lead")
+      ? "Building… splitting the backing vocals takes a minute or two (longer the first time, while the model downloads)."
+      : "Building… this takes up to a minute (the gate takes longest).");
     try {
-      const { job } = await api("remix", { folder: s.folder, fill, gate });
+      const { job } = await api("remix", { folder: s.folder, fill, gate, backing });
       let st;
       do { await new Promise(r => setTimeout(r, 1500)); st = await (await fetch(`/api/job/${job}`)).json(); }
       while (st.status === "queued" || st.status === "running");

@@ -358,9 +358,11 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 fill = [s for s in body.get("fill", []) if s in stemsplit.STEM_MAP]
                 gate = body.get("gate")
                 gate = None if gate is None else max(-60.0, min(0.0, float(gate)))
-                if not fill and gate is None:
+                backing = bool(body.get("backing"))
+                if not fill and gate is None and not backing:
                     raise ValueError("choose at least one option")
-                return self.send_json({"job": start_job(lambda job: stemsplit.remix(self.staging / folder, fill, gate))})
+                return self.send_json({"job": start_job(
+                    lambda job: stemsplit.remix(self.staging / folder, fill, gate, backing))})
             if action == "vocals":
                 folder, lyrics = self.staged_folder(body.get("folder")), str(body.get("lyrics") or "")
                 if not lyrics.strip():
