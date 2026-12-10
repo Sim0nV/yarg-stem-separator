@@ -520,36 +520,90 @@ def split_song(song_dir, model=DEFAULT_MODEL, staging=STAGING_DIR, source=None, 
 LEAD, BACKING = "vocals_lead", "vocals_backing"  # raw/ file names of the lead/backing split
 
 
-def split_backing(vocals, sr, raw_dir=None):
+def lead_vocals(vocals, sr):
+    """The lead vocals in a vocal stem, from BACKING_MODEL (loaded if needed; see unload_backing_model)."""
+    mi = get_separator(BACKING_MODEL).model_instance
+    if hasattr(mi, "overlap"):
+        mi.overlap = BACKING_OVERLAP
+    out = separate(vocals, sr, BACKING_MODEL)
+    # Karaoke models name the lead "vocals" (the rest is "instrumental"); fall back to any vocal-ish name.
+    key = next((k for k in ("vocals", "lead vocals", "lead") if k in out),
+               next((k for k in out if "vocal" in k and "back" not in k and "instr" not in k), None))
+    if key is None:
+        raise ValueError(f"the backing-vocals model gave no lead output (got {', '.join(out)})")
+    return out[key]
+
+
+def unload_backing_model():
+    """BACKING_MODEL is rarely used: don't keep it in (GPU) memory next to the main model."""
+    if _separators.pop(BACKING_MODEL, None) is not None:
+        try:
+            import torch
+            torch.cuda.empty_cache()
+        except Exception:
+            pass
+
+
+def split_backing(vocals, sr, raw_dir=None, keep_loaded=False):
     """Split a vocal stem into (lead, backing) with BACKING_MODEL; backing is vocals minus lead.
 
     With raw_dir, the result is cached there as vocals_lead.ogg / vocals_backing.ogg and reused."""
     paths = [Path(raw_dir) / f"{n}.ogg" for n in (LEAD, BACKING)] if raw_dir else []
     if paths and all(p.exists() for p in paths):
         return tuple(fit_length(read_audio(p)[0], len(vocals), vocals.shape[1]) for p in paths)
-    mi = get_separator(BACKING_MODEL).model_instance
-    if hasattr(mi, "overlap"):
-        mi.overlap = BACKING_OVERLAP
     try:
-        out = separate(vocals, sr, BACKING_MODEL)
+        lead = lead_vocals(vocals, sr)
     finally:
-        _separators.pop(BACKING_MODEL, None)  # rarely used: don't keep a second model in (GPU) memory
-        del mi
-        try:
-            import torch
-            torch.cuda.empty_cache()
-        except Exception:
-            pass
-    # Karaoke models name the lead "vocals" (the rest is "instrumental"); fall back to any vocal-ish name.
-    key = next((k for k in ("vocals", "lead vocals", "lead") if k in out),
-               next((k for k in out if "vocal" in k and "back" not in k and "instr" not in k), None))
-    if key is None:
-        raise ValueError(f"the backing-vocals model gave no lead output (got {', '.join(out)})")
-    lead = out[key]
+        if not keep_loaded:
+            unload_backing_model()
     backing = vocals - lead  # exact: lead + backing is the vocal stem
     for p, data in zip(paths, (lead, backing)):
         write_ogg(p, data, sr)
     return lead, backing
+
+
+# A quick look for backing vocals: the model runs on a few of the loudest stretches of the
+# vocal stem (one per third of the song) instead of all of it.
+PROBE_SECONDS, PROBE_WINDOWS = 15, 3
+
+
+def probe_windows(vocals, sr, seconds=PROBE_SECONDS, count=PROBE_WINDOWS):
+    """[(start, end) frame ranges]: the loudest `seconds` of each of `count` equal parts of the song."""
+    win = int(seconds * sr)
+    if len(vocals) <= win * count:
+        return [(0, len(vocals))]
+    energy = np.square(vocals, dtype=np.float64).mean(axis=1)
+    csum = np.concatenate([[0.0], np.cumsum(energy)])
+    out = []
+    for k in range(count):
+        a, b = k * len(vocals) // count, (k + 1) * len(vocals) // count
+        if b - a <= win:
+            out.append((a, b))
+            continue
+        starts = np.arange(a, b - win, sr // 4)
+        best = int(starts[np.argmax(csum[starts + win] - csum[starts])])
+        out.append((best, best + win))
+    return out
+
+
+def probe_backing(vocals, sr):
+    """Estimate how much backing vocals a vocal stem holds, from a few short samples.
+
+    Returns {"backing_db": level of the backing relative to the whole vocal stem in the samples,
+    "backing_share": fraction of sung seconds in which the backing is within 10 dB of the stem,
+    "width_db": side (L-R) relative to mid (L+R) of the whole stem (wide-panned backing shows here),
+    "seconds": how much audio the model looked at}. The model stays loaded for the next song."""
+    excerpt = np.concatenate([vocals[a:b] for a, b in probe_windows(vocals, sr)])
+    backing = excerpt - lead_vocals(excerpt, sr)
+    act = np.array(activity(backing, excerpt, sr))
+    level = np.array(activity(excerpt, np.full_like(excerpt, 1.0), sr))  # dBFS per second
+    sung = level > level.max() - 30 if len(level) else level
+    width = None
+    if vocals.shape[1] == 2:
+        width = round(rms_db(vocals[:, 0] - vocals[:, 1]) - rms_db(vocals[:, 0] + vocals[:, 1]), 1)
+    return {"backing_db": round(rms_db(backing) - rms_db(excerpt), 1),
+            "backing_share": round(float((act[sung] > -10).mean()), 2) if sung.any() else 0.0,
+            "width_db": width, "seconds": round(len(excerpt) / sr)}
 
 
 def remix(staged, fill=(), gate_song_db=None, backing=False):

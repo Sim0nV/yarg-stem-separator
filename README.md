@@ -141,6 +141,22 @@ have). For AMD cards, the ROCm driver must already be installed (AMD supports Ub
   the original song audio (and chart, if vocals were added) is restored. After committing,
   rescan songs in YARG.
 
+### Backing vocals in committed songs
+
+*Library & splitting → Backing vocals in committed songs → Check committed songs* runs the
+lead/backing model on about 45 seconds of each committed song's vocals.ogg (the loudest part
+of each third of the song; about 10 seconds per song on a GPU) and lists the songs that likely
+have backing vocals as well as the lead. Nothing in your song folders changes. It can be
+stopped and carried on later, and only looks at a song again if its vocals.ogg changes.
+
+On a committed song's page, **Move backing vocals into song.ogg** splits the whole vocals.ogg
+(about a minute): vocals.ogg keeps the lead and the backing vocals are added to song.ogg. The
+two files as they were stay in the folder as `vocals.ogg.prebacking` and `song.ogg.prebacking`
+(not `.ogg`, so YARG doesn't play them). **Put the backing vocals back** restores them exactly,
+and undoing the whole commit removes everything as before. Duets can be flagged too: the model
+may take the second singer for backing vocals, so listen before moving those. Not available
+for `.sng` packages yet.
+
 ### Songs with no vocals charted
 
 > **Accuracy:** this is automatic charting, so expect mistakes: notes can land slightly

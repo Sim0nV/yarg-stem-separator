@@ -125,6 +125,16 @@ def check_vocals_in_background(staging):
     threading.Thread(target=run, daemon=True).start()
 
 
+def scan_backing_in_background(staging):
+    """Sample committed songs' vocals.ogg for backing vocals (a few seconds per song; see library)."""
+    def run():
+        try:
+            library.scan_backing(staging)
+        except Exception:
+            traceback.print_exc()
+    threading.Thread(target=run, daemon=True).start()
+
+
 _chart_lyrics = {}
 
 
@@ -340,6 +350,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 "con_backups": str(library.con_backup_dir(self.staging)),
                 "has_settings": bool(library.load_settings(self.staging)["roots"]), "queue_running": QUEUE.running,
                 "vocals_checking": library.vocals_check_running(),
+                "backing_scan": dict(library.backing_progress),
                 "vocals": vocals_available()}
 
     # ------------------------------------------------------------ writes
@@ -411,6 +422,19 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                                        "held_text": library.describe_held(held)})
             if action == "queue/start":
                 QUEUE.start(self.staging, library.load_settings(self.staging))
+                return self.send_json({"ok": True})
+            if action == "backing/scan":
+                scan_backing_in_background(self.staging)
+                return self.send_json({"ok": True})
+            if action == "backing/stop":
+                library._backing_stop.set()
+                return self.send_json({"ok": True})
+            if action == "backing/move":
+                source = self.known_source(body.get("source"))
+                return self.send_json({"job": start_job(lambda job: library.move_backing(
+                    self.staging, source, log=lambda step: job.update(step=step)) and str(source))})
+            if action == "backing/undo":
+                library.undo_backing(self.staging, self.known_source(body.get("source")))
                 return self.send_json({"ok": True})
             if action == "queue/stop":
                 QUEUE.stop_requested = True

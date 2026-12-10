@@ -566,7 +566,8 @@ def _undo_con(staging, folder, record):
         backup.parent.rmdir()
     with edit_state(staging) as state:
         set_song(state, original, status="pending", staged=None, variant=None, files=None, flags=[],
-                 folder=None, con_backup=None, needs_vocals=False, vocals_added=False, vocals_checked=None)
+                 folder=None, con_backup=None, needs_vocals=False, vocals_added=False, vocals_checked=None,
+                 backing=None)
     _remove_staged(staging, original)  # a vocal chart staged for the committed song
     return record
 
@@ -604,7 +605,7 @@ def undo(staging, source):
     record_path.unlink()
     with edit_state(staging) as state:
         set_song(state, song_dir, status="pending", staged=None, variant=None, files=None, flags=[],
-                 needs_vocals=False, vocals_added=False, vocals_checked=None)
+                 needs_vocals=False, vocals_added=False, vocals_checked=None, backing=None)
     _remove_staged(staging, song_dir)  # a vocal chart staged for the committed song
     return record
 
@@ -783,6 +784,190 @@ def undo_vocals(staging, source):
         if e:
             # its own chart is back, which had no vocals; the next check confirms it
             e.update(vocals_added=False, needs_vocals=True, files=record["files"], vocals_checked=None)
+
+
+# ---------------------------------------------------------------- backing vocals in committed songs
+# A committed song's vocals.ogg may hold backing vocals as well as the lead. The scan samples each
+# one with the lead/backing model (stemsplit.probe_backing); move_backing() then splits the whole
+# vocals.ogg, keeps the lead there and adds the backing vocals to song.ogg. The two files as they
+# were are kept with BACKING_SUFFIX (not .ogg, or the game would play them too) and listed in the
+# commit record, so undo_backing() puts them back and undoing the whole commit removes them.
+
+BACKING_SUFFIX = ".prebacking"
+BACKING_FILES = ("vocals.ogg", "song.ogg")
+# "likely": in the scan's samples the backing vocals are within this many dB of the whole vocal stem,
+# or close to it (within 10 dB) in at least this share of the sung seconds. On 43 test songs this
+# matched full-song splits; songs well below it had at most faint harmonies or bleed.
+BACKING_LIKELY_DB = -10.0
+BACKING_LIKELY_SHARE = 0.3
+_backing_scan = threading.Lock()
+_backing_stop = threading.Event()
+backing_progress = {}
+
+
+def _committed_folder(staging, source, e=None):
+    """(song folder, commit record, state entry) of a committed song whose backing vocals can be moved."""
+    e = load_state(staging)["songs"].get(str(source), {}) if e is None else e
+    if e.get("status") != "committed":
+        raise ValueError("this song isn't committed")
+    if e.get("kind") == "sng":
+        raise ValueError("moving backing vocals isn't supported for .sng packages yet")
+    song_dir = Path(e.get("folder") or source)  # CON songs live in the folder made from the CON
+    record = _read_record(song_dir)
+    if record is None:
+        raise ValueError(f"{song_dir.name} has no commit record")
+    ours = set(record.get("files", [])) | {record.get("replaced")}
+    missing = [n for n in BACKING_FILES if n not in ours or not (song_dir / n).is_file()]
+    if missing:
+        raise ValueError(f"{song_dir.name} has no {' or '.join(missing)} from its commit")
+    return song_dir, record, e
+
+
+def _vocals_key(song_dir):
+    st = (song_dir / "vocals.ogg").stat()
+    return [st.st_size, st.st_mtime_ns]
+
+
+def backing_verdict(probe):
+    likely = probe["backing_db"] >= BACKING_LIKELY_DB or probe["backing_share"] >= BACKING_LIKELY_SHARE
+    return "likely" if likely else "unlikely"
+
+
+def scan_backing(staging, log=print):
+    """Sample every committed song's vocals.ogg for backing vocals; results go in the state as "backing".
+
+    A song is looked at again only when its vocals.ogg changes. Stops early when _backing_stop is set.
+    Returns how many songs were checked, or None if a scan is already running."""
+    if not _backing_scan.acquire(blocking=False):
+        return None
+    _backing_stop.clear()
+    try:
+        songs = []
+        for source, e in load_state(staging)["songs"].items():
+            if e.get("status") != "committed" or (e.get("backing") or {}).get("moved"):
+                continue
+            try:
+                song_dir, _, _ = _committed_folder(staging, source, e)
+            except (ValueError, OSError):
+                continue
+            if (e.get("backing") or {}).get("key") != _vocals_key(song_dir):
+                songs.append((source, song_dir))
+        backing_progress.update(total=len(songs), done=0, likely=0, current=None, error=None, running=True)
+        found = {}
+
+        def save():
+            with edit_state(staging) as state:
+                for src, result in found.items():
+                    if state["songs"].get(src, {}).get("status") == "committed":
+                        state["songs"][src]["backing"] = result
+            found.clear()
+
+        for source, song_dir in songs:
+            if _backing_stop.is_set():
+                break
+            backing_progress["current"] = song_dir.name
+            try:
+                key = _vocals_key(song_dir)
+                vocals, sr = stemsplit.read_audio(song_dir / "vocals.ogg")
+                probe = stemsplit.probe_backing(vocals, sr)
+                probe.update(key=key, verdict=backing_verdict(probe), checked=_now())
+                backing_progress["likely"] += probe["verdict"] == "likely"
+                found[source] = probe
+            except Exception as ex:  # one unreadable song shouldn't stop the scan
+                log(f"   backing check failed for {song_dir.name}: {ex}")
+            backing_progress["done"] += 1
+            if len(found) >= 5:
+                save()
+        save()
+        return backing_progress["done"]
+    except Exception as ex:
+        backing_progress["error"] = str(ex)
+        raise
+    finally:
+        stemsplit.unload_backing_model()
+        backing_progress.update(running=False, current=None)
+        _backing_scan.release()
+
+
+def move_backing(staging, source, log=print):
+    """Split a committed song's vocals.ogg: the lead stays, the backing vocals are added to song.ogg."""
+    if _backing_scan.locked():
+        raise ValueError("the check for backing vocals is running; stop it or let it finish first")
+    song_dir, record, e = _committed_folder(staging, source)
+    if record.get("backing"):
+        raise ValueError("the backing vocals were already moved for this song")
+    clash = [n + BACKING_SUFFIX for n in BACKING_FILES if (song_dir / (n + BACKING_SUFFIX)).exists()]
+    if clash:
+        raise ValueError(f"{song_dir.name} already has {', '.join(clash)}; move it out of the way first")
+    log("reading the stems")
+    vocals, sr = stemsplit.read_audio(song_dir / "vocals.ogg")
+    song, song_sr = stemsplit.read_audio(song_dir / "song.ogg")
+    if song_sr != sr:
+        raise ValueError("vocals.ogg and song.ogg have different sample rates")
+    vocals = stemsplit.fit_length(vocals, len(song), song.shape[1])
+    log("splitting lead and backing vocals")
+    lead, backing = stemsplit.split_backing(vocals, sr)
+    log("writing the stems")
+    work = Path(staging) / "_backing"
+    work.mkdir(parents=True, exist_ok=True)
+    tmp = []
+    try:
+        for name, data in (("vocals.ogg", lead), ("song.ogg", song + backing)):
+            stemsplit.write_ogg(work / name, data, sr)
+            shutil.copy2(work / name, song_dir / (name + TMP_SUFFIX))
+            tmp.append(name)
+        for name in BACKING_FILES:
+            os.replace(song_dir / name, song_dir / (name + BACKING_SUFFIX))
+    except Exception:
+        for name in BACKING_FILES:  # put back whatever was already renamed
+            if (song_dir / (name + BACKING_SUFFIX)).exists() and not (song_dir / name).exists():
+                os.replace(song_dir / (name + BACKING_SUFFIX), song_dir / name)
+        for name in tmp:
+            (song_dir / (name + TMP_SUFFIX)).unlink(missing_ok=True)
+        raise
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    for name in tmp:
+        os.replace(song_dir / (name + TMP_SUFFIX), song_dir / name)
+    backups = {n: n + BACKING_SUFFIX for n in BACKING_FILES}
+    record["backing"] = {"moved": _now(), "model": stemsplit.BACKING_MODEL, "backups": backups}
+    record["files"] = record.get("files", []) + [b for b in backups.values() if b not in record.get("files", [])]
+    _write_record(song_dir, record)
+    level = round(stemsplit.rms_db(backing) - stemsplit.rms_db(vocals), 1)
+    with edit_state(staging) as state:
+        entry = state["songs"].get(str(source))
+        if entry:
+            entry["backing"] = {**(entry.get("backing") or {}), "moved": record["backing"]["moved"],
+                                "moved_db": level}
+            entry["files"] = record["files"]
+    return record
+
+
+def undo_backing(staging, source):
+    """Put a committed song's vocals.ogg and song.ogg back as they were before move_backing()."""
+    e = load_state(staging)["songs"].get(str(source), {})
+    song_dir = Path(e.get("folder") or source)
+    record = _read_record(song_dir) or {}
+    moved = record.get("backing")
+    if not moved:
+        raise ValueError("the backing vocals weren't moved for this song")
+    backups = {n: b for n, b in moved.get("backups", {}).items() if n in BACKING_FILES and b == n + BACKING_SUFFIX}
+    missing = [b for b in backups.values() if not (song_dir / b).is_file()]
+    if missing:
+        raise ValueError(f"the saved stems are missing in {song_dir.name}: {', '.join(missing)}")
+    for name, bak in backups.items():
+        os.replace(song_dir / bak, song_dir / name)
+    record["files"] = [f for f in record.get("files", []) if f not in backups.values()]
+    del record["backing"]
+    _write_record(song_dir, record)
+    with edit_state(staging) as state:
+        entry = state["songs"].get(str(source))
+        if entry:
+            b = {k: v for k, v in (entry.get("backing") or {}).items() if k not in ("moved", "moved_db")}
+            if b.get("key"):
+                b["key"] = _vocals_key(song_dir)  # the same vocals.ogg as when it was checked
+            entry["backing"] = b
+            entry["files"] = record["files"]
 
 
 def skip(staging, source):
