@@ -125,11 +125,11 @@ def check_vocals_in_background(staging):
     threading.Thread(target=run, daemon=True).start()
 
 
-def scan_backing_in_background(staging):
-    """Sample committed songs' vocals.ogg for backing vocals (a few seconds per song; see library)."""
+def backing_job_in_background(work, staging):
+    """Run a backing-vocals job (library.scan_backing or prepare_backing) in the background."""
     def run():
         try:
-            library.scan_backing(staging)
+            work(staging)
         except Exception:
             traceback.print_exc()
     threading.Thread(target=run, daemon=True).start()
@@ -311,8 +311,9 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                         original_file=data.get("original_file", "original.ogg"),
                         truth=[], raw=sorted(p.stem for p in (self.staging / raw_folder / "raw").glob("*.ogg")))
             songs.append(data)
-        for folder, data in library.staged_folders(self.staging, kinds=("vocals",)).items():
-            data.update(folder=folder, raw_folder=folder, raw=[], truth=[],
+        for folder, data in library.staged_folders(self.staging, kinds=("vocals", "backing")).items():
+            data.update(folder=folder, raw_folder=folder, truth=[],
+                        raw=sorted(p.stem for p in (self.staging / folder / "raw").glob("*.ogg")),
                         files=sorted(p.stem for p in (self.staging / folder).glob("*.ogg") if p.stem != "original"))
             songs.append(data)
         for m in sorted(self.staging.glob("BENCH - */manifest.json")):
@@ -423,9 +424,21 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             if action == "queue/start":
                 QUEUE.start(self.staging, library.load_settings(self.staging))
                 return self.send_json({"ok": True})
-            if action == "backing/scan":
-                scan_backing_in_background(self.staging)
+            if action in ("backing/scan", "backing/prepare"):
+                if library._backing_scan.locked():
+                    raise ValueError("a backing-vocals job is already running")
+                work = library.scan_backing if action == "backing/scan" else library.prepare_backing
+                backing_job_in_background(work, self.staging)
                 return self.send_json({"ok": True})
+            if action == "backing/commit":
+                return self.send_json({"ok": True, "record": library.commit_backing(
+                    self.staging, self.staged_folder(body.get("folder")))})
+            if action == "backing/discard":
+                library.discard_backing(self.staging, self.staged_folder(body.get("folder")))
+                return self.send_json({"ok": True})
+            if action == "backing/commit-all":
+                committed, errors = library.commit_all_backing(self.staging)
+                return self.send_json({"ok": True, "committed": committed, "errors": errors})
             if action == "backing/stop":
                 library._backing_stop.set()
                 return self.send_json({"ok": True})

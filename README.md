@@ -149,6 +149,14 @@ of each third of the song; about 10 seconds per song on a GPU) and lists the son
 have backing vocals as well as the lead. Nothing in your song folders changes. It can be
 stopped and carried on later, and only looks at a song again if its vocals.ogg changes.
 
+**Prepare N likely songs for review** then splits each of those songs' vocals.ogg (about 30
+seconds per song) into staging, without touching the song folders. They appear under
+*Backing vocals to review* on the left: listen (solo Vocals for the lead; under Raw model
+outputs, *vocals: backing* is what moves to song.ogg), then **Commit** or **Discard** each one.
+Splits where the lead goes missing in much of the charted singing are flagged: the model
+probably took lead singing for backing there. **Commit all unflagged** commits the rest
+without listening.
+
 On a committed song's page, **Move backing vocals into song.ogg** splits the whole vocals.ogg
 (about a minute): vocals.ogg keeps the lead and the backing vocals are added to song.ogg. The
 two files as they were stay in the folder as `vocals.ogg.prebacking` and `song.ogg.prebacking`
