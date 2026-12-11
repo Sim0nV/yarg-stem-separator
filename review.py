@@ -312,6 +312,11 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                         truth=[], raw=sorted(p.stem for p in (self.staging / raw_folder / "raw").glob("*.ogg")))
             songs.append(data)
         for folder, data in library.staged_folders(self.staging, kinds=("vocals", "backing")).items():
+            if data["kind"] == "backing":
+                try:  # edits are previewed against song.ogg without the backing vocals
+                    data["has_before"] = library.ensure_backing_before(self.staging, folder)
+                except (OSError, ValueError):
+                    data["has_before"] = False
             data.update(folder=folder, raw_folder=folder, truth=[],
                         raw=sorted(p.stem for p in (self.staging / folder / "raw").glob("*.ogg")),
                         files=sorted(p.stem for p in (self.staging / folder).glob("*.ogg") if p.stem != "original"))
@@ -433,6 +438,9 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             if action == "backing/commit":
                 return self.send_json({"ok": True, "record": library.commit_backing(
                     self.staging, self.staged_folder(body.get("folder")))})
+            if action == "backing/edits":
+                return self.send_json({"ok": True, "edits": library.save_backing_edits(
+                    self.staging, self.staged_folder(body.get("folder")), body.get("edits") or [])})
             if action == "backing/discard":
                 library.discard_backing(self.staging, self.staged_folder(body.get("folder")))
                 return self.send_json({"ok": True})

@@ -155,7 +155,15 @@ seconds per song) into staging, without touching the song folders. They appear u
 outputs, *vocals: backing* is what moves to song.ogg), then **Commit** or **Discard** each one.
 Splits where the lead goes missing in much of the charted singing are flagged: the model
 probably took lead singing for backing there. **Commit all unflagged** commits the rest
-without listening.
+without listening (and flagged ones you've edited).
+
+Where the model got it wrong, fix it under **Edit lead and backing** on the review screen:
+drag across the strip (or click a charted vocal phrase; shift-click adds the next one) and
+choose **All to lead** (everything sung there stays in vocals.ogg), **All to backing**
+(everything goes to song.ogg), **Swap** (the model's backing becomes the lead there, and the
+other way round) or **Model's split**. You hear the result straight away in *Split stems*, and
+commit writes exactly that. Edits are saved with the prepared split. They work on stretches of
+time: where the lead and a harmony sing at once, both go one way, or swap.
 
 On a committed song's page, **Move backing vocals into song.ogg** splits the whole vocals.ogg
 (about a minute): vocals.ogg keeps the lead and the backing vocals are added to song.ogg. The

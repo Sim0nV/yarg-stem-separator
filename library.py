@@ -22,6 +22,8 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+import numpy as np
+
 import rbcon as con
 import stemsplit
 
@@ -948,6 +950,8 @@ def stage_backing(staging, source, log=print, keep_loaded=False):
             else:
                 _link_or_copy(song_dir / n, staged / n)
         _link_or_copy(song_dir / "vocals.ogg", staged / "raw" / "vocals.ogg")
+        (staged / "before").mkdir()
+        _link_or_copy(song_dir / "song.ogg", staged / BEFORE_SONG)  # for edits (see apply_backing_edits)
         stemsplit.write_ogg(staged / "raw" / f"{stemsplit.LEAD}.ogg", lead, sr)
         stemsplit.write_ogg(staged / "raw" / f"{stemsplit.BACKING}.ogg", backing, sr)
         backup = record.get("backup")
@@ -994,6 +998,88 @@ def stage_backing(staging, source, log=print, keep_loaded=False):
     return folder
 
 
+# ---- editing which parts of the vocals count as lead or backing
+# Edits are time ranges [start s, end s, mode] saved in the staged manifest. Each range decides
+# where the model's lead and backing go there: "lead" (both to vocals.ogg), "backing" (both to
+# song.ogg) or "swap" (the model's backing is the lead, and the other way round). Elsewhere the
+# model's split stands. Lead + backing is the vocal stem, so the full mix never changes.
+BEFORE_SONG = "before/song.ogg"  # song.ogg as it is in the song folder, without the backing vocals
+EDIT_MODES = {"lead": (1.0, 1.0), "backing": (0.0, 0.0), "swap": (0.0, 1.0)}  # (lead, backing) shares in vocals.ogg
+EDIT_FADE = 0.03  # seconds of crossfade at each edit's edges
+
+
+def clean_edits(edits, duration=None):
+    """Validated, sorted, non-overlapping [[start, end, mode], ...] (later ranges win where they overlap)."""
+    out = []
+    for item in edits or []:
+        a, b, mode = float(item[0]), float(item[1]), str(item[2])
+        if mode not in EDIT_MODES:
+            raise ValueError(f"unknown edit: {mode}")
+        a, b = max(0.0, min(a, b)), max(a, b)
+        if duration is not None:
+            b = min(b, duration)
+        if b - a < 0.01:
+            continue
+        cut = []
+        for c, d, m in out:  # the new range replaces what it covers
+            if d <= a or c >= b:
+                cut.append([c, d, m])
+            else:
+                if c < a:
+                    cut.append([c, a, m])
+                if d > b:
+                    cut.append([b, d, m])
+        out = sorted(cut + [[a, b, mode]])
+    merged = []
+    for c, d, m in out:
+        if merged and merged[-1][2] == m and c - merged[-1][1] < 1e-6:
+            merged[-1][1] = d
+        else:
+            merged.append([c, d, m])
+    return [[round(c, 3), round(d, 3), m] for c, d, m in merged]
+
+
+def edit_curves(edits, frames, sr):
+    """Per-sample (lead share, backing share) in vocals.ogg, shaped [frames, 1], with short crossfades."""
+    lead = np.ones(frames, dtype=np.float32)
+    back = np.zeros(frames, dtype=np.float32)
+    for a, b, mode in edits:
+        i, j = int(a * sr), min(frames, int(b * sr))
+        lead[i:j], back[i:j] = EDIT_MODES[mode]
+    n = int(EDIT_FADE * sr)
+    if n > 1 and edits:
+        lead, back = _smooth(lead, n), _smooth(back, n)
+    return lead[:, None], back[:, None]
+
+
+def _smooth(x, n):
+    """Centred moving average over n samples (turns each step into a linear crossfade)."""
+    c = np.concatenate([[0.0], np.cumsum(np.pad(x.astype(np.float64), (n // 2, n - n // 2 - 1), mode="edge"))])
+    return ((c[n:] - c[:-n]) / n).astype(np.float32)
+
+
+def save_backing_edits(staging, folder, edits):
+    staged, m = _staged_backing(staging, folder)
+    m["edits"] = clean_edits(edits)
+    (staged / "manifest.json").write_text(json.dumps(m, indent=2), encoding="utf-8")
+    return m["edits"]
+
+
+def apply_backing_edits(staged, m):
+    """Rebuild the staged vocals.ogg and song.ogg from the model's lead/backing and the edits."""
+    song_dir = Path(m["song_dir"])
+    before = staged / BEFORE_SONG if (staged / BEFORE_SONG).exists() else song_dir / "song.ogg"
+    if before != staged / BEFORE_SONG and _sha1(before) != m["sha1"]["song.ogg"]:
+        raise ValueError("song.ogg changed since this was prepared; discard it and prepare it again")
+    song, sr = stemsplit.read_audio(before)
+    frames, channels = len(song), song.shape[1]
+    lead = stemsplit.fit_length(stemsplit.read_audio(staged / "raw" / f"{stemsplit.LEAD}.ogg")[0], frames, channels)
+    back = stemsplit.fit_length(stemsplit.read_audio(staged / "raw" / f"{stemsplit.BACKING}.ogg")[0], frames, channels)
+    a, b = edit_curves(m.get("edits") or [], frames, sr)
+    stemsplit.write_ogg(staged / "vocals.ogg", lead * a + back * b, sr)
+    stemsplit.write_ogg(staged / "song.ogg", song + lead * (1 - a) + back * (1 - b), sr)
+
+
 def _staged_backing(staging, folder):
     staged = Path(staging) / folder
     m = stemsplit.read_manifest(staged)
@@ -1015,6 +1101,8 @@ def commit_backing(staging, folder):
     clash = [n + BACKING_SUFFIX for n in BACKING_FILES if (song_dir / (n + BACKING_SUFFIX)).exists()]
     if clash:
         raise ValueError(f"{song_dir.name} already has {', '.join(clash)}; move it out of the way first")
+    if m.get("edits"):
+        apply_backing_edits(staged, m)
     tmp = []
     try:
         for name in BACKING_FILES:
@@ -1039,10 +1127,23 @@ def commit_backing(staging, folder):
         entry = state["songs"].get(str(source))
         if entry:
             entry["backing"] = {**(entry.get("backing") or {}), "moved": record["backing"]["moved"],
-                                "moved_db": m.get("backing_db")}
+                                "moved_db": m.get("backing_db"), "edited": len(m.get("edits") or [])}
             entry["files"] = record["files"]
     shutil.rmtree(staged, ignore_errors=True)
     return record
+
+
+def ensure_backing_before(staging, folder):
+    """Splits prepared before edits existed have no before/song.ogg: link it in if song.ogg is unchanged."""
+    staged, m = _staged_backing(staging, folder)
+    if (staged / BEFORE_SONG).exists():
+        return True
+    src = Path(m["song_dir"]) / "song.ogg"
+    if not src.is_file() or _sha1(src) != m["sha1"]["song.ogg"]:
+        return False
+    (staged / "before").mkdir(exist_ok=True)
+    _link_or_copy(src, staged / BEFORE_SONG)
+    return True
 
 
 def discard_backing(staging, folder):
@@ -1097,7 +1198,7 @@ def commit_all_backing(staging):
     """Commit every staged backing-vocals split that isn't flagged. Returns (committed song names, errors)."""
     committed, errors = [], []
     for folder, m in staged_folders(staging, kinds=("backing",)).items():
-        if m.get("flags"):
+        if m.get("flags") and not m.get("edits"):
             continue
         try:
             commit_backing(staging, folder)
