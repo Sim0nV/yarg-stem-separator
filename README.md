@@ -165,7 +165,15 @@ other way round) or **Model's split**. You hear the result straight away in *Spl
 commit writes exactly that. Edits are saved with the prepared split. They work on stretches of
 time: where the lead and a harmony sing at once, both go one way, or swap.
 
-On a committed song's page, **Move backing vocals into song.ogg** splits the whole vocals.ogg
+Songs whose backing vocals were already moved can be edited again: **Edit again** on the song's
+page, or **Prepare N moved songs to edit again** for all of them (unedited ones first). Each is
+split again from its kept `vocals.ogg.prebacking` and `song.ogg.prebacking`, starting with the
+edits it was committed with (edits committed before this existed weren't saved). Committing it
+replaces vocals.ogg and song.ogg and leaves the `.prebacking` originals as they are, so putting
+them back still works. *Commit all unflagged* leaves these for you to listen to.
+
+On a committed song's page, **Prepare for review** stages one song the same way, and
+**Move backing vocals into song.ogg** splits the whole vocals.ogg and commits it straight away
 (about a minute): vocals.ogg keeps the lead and the backing vocals are added to song.ogg. The
 two files as they were stay in the folder as `vocals.ogg.prebacking` and `song.ogg.prebacking`
 (not `.ogg`, so YARG doesn't play them). **Put the backing vocals back** restores them exactly,

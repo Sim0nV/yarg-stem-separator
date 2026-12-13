@@ -180,8 +180,8 @@ function renderNav() {
     section("Committed, no vocals charted", vocalsTodo.length, simple(vocalsTodo, e => draftFor(e.source)
       ? "♪ vocals charted, waiting for you to commit" : `<span class="warn">♪ has vocals.ogg, no vocal part</span>`)) +
     section("Backing vocals to review", backingStaged.length, backingStaged.map(b => navButton(`folder:${b.folder}`, b.song,
-      (b.edits || []).length ? `✎ ${b.edits.length} edit${b.edits.length === 1 ? "" : "s"}`
-      : (b.flags || []).length ? `<span class="warn">⚠ lead may be missing in places</span>` : `backing vocals ${b.backing_db} dB vs the vocal track`)).join("")) +
+      (b.again ? "↺ committed before · " : "") + ((b.edits || []).length ? `✎ ${b.edits.length} edit${b.edits.length === 1 ? "" : "s"}`
+      : (b.flags || []).length ? `<span class="warn">⚠ lead may be missing in places</span>` : `backing vocals ${b.backing_db} dB vs the vocal track`))).join("")) +
     section("Failed", failed.length, simple(failed, e => `<span class="warn">${esc(e.error || "")}</span>`)) +
     section("Committed", committed.length, simple(committed, e => esc(e.variant || "") + backingNote(e)), false) +
     section("Skipped", skipped.length, simple(skipped, () => ""), false) +
@@ -294,25 +294,35 @@ function backingNote(e) {
 function backingCard(e, source) {
   if (e.kind === "sng") return "";
   const b = e.backing || {};
+  const prepared = lib.songs.find(x => x.kind === "backing" && x.source === source);
   if (b.moved) {
     return `<div class="card"><b>Backing vocals moved into song.ogg</b>
       <p style="margin:4px 0 8px">On ${esc(b.moved.replace("T", " "))}: vocals.ogg now holds the lead singer only, and the backing vocals
         (about ${esc(String(-b.moved_db))} dB below the whole vocal track) play from song.ogg, so you still hear them when you miss.
-        The two files as they were are kept as <code>vocals.ogg.prebacking</code> and <code>song.ogg.prebacking</code>.</p>
-      <button class="btn" id="backing-undo">Put the backing vocals back in vocals.ogg</button><div class="status-msg" id="backing-msg"></div></div>`;
+        The two files as they were are kept as <code>vocals.ogg.prebacking</code> and <code>song.ogg.prebacking</code>.
+        ${b.edited ? `Committed with ${b.edited} edit${b.edited === 1 ? "" : "s"}.` : ""}</p>
+      ${prepared ? `<p style="margin:4px 0 8px">It's prepared to edit again.</p>
+        <button class="btn primary" data-backing-review="${esc(prepared.folder)}">Listen and edit</button>`
+      : `<button class="btn" id="backing-prepare-one">Edit again</button>`}
+      <button class="btn" id="backing-undo">Put the backing vocals back in vocals.ogg</button>
+      ${prepared ? "" : `<p class="note">Edit again splits the kept originals again (about 30 seconds) for the review screen, so you can change which
+        parts are lead or backing. ${b.edited && !b.edits_kept ? "Edits made before “Edit again” existed weren't saved, so it starts from the model's split. "
+        : b.edited ? "It starts with the edits you committed. " : ""}The song folder doesn't change until you commit there.</p>`}
+      <div class="status-msg" id="backing-msg"></div></div>`;
   }
   const found = b.verdict === "likely"
     ? `<p class="warn" style="margin:4px 0 8px">vocals.ogg probably has backing vocals: in the loudest sung parts they're about
          ${esc(String(-b.backing_db))} dB below the whole vocal track${b.backing_share ? `, and close to the lead in ${Math.round(b.backing_share * 100)}% of those seconds` : ""}.</p>`
     : b.verdict ? `<p class="note" style="margin:4px 0 8px">The check found little backing vocals in vocals.ogg (about ${esc(String(-b.backing_db))} dB below the whole vocal track).</p>`
     : `<p class="note" style="margin:4px 0 8px">Not checked for backing vocals yet (Library &amp; splitting → Backing vocals).</p>`;
-  const prepared = lib.songs.find(x => x.kind === "backing" && x.source === source);
   if (prepared) return `<div class="card"><b>Backing vocals</b>${found}
     <p style="margin:4px 0 8px">A lead/backing split is prepared for review.</p>
     <button class="btn primary" data-backing-review="${esc(prepared.folder)}">Listen and decide</button></div>`;
   return `<div class="card"><b>Backing vocals</b>${found}
-    <button class="btn ${b.verdict === "likely" ? "primary" : ""}" id="backing-move">Move backing vocals into song.ogg</button>
-    <p class="note">Splits vocals.ogg into lead and backing vocals (about a minute). vocals.ogg keeps the lead, the backing vocals move to song.ogg,
+    <button class="btn ${b.verdict === "likely" ? "primary" : ""}" id="backing-prepare-one">Prepare for review</button>
+    <button class="btn" id="backing-move">Move backing vocals into song.ogg</button>
+    <p class="note">Prepare for review splits it (about 30 seconds) for the review screen, where you can listen and edit which parts are lead or backing
+      before committing. Move splits vocals.ogg into lead and backing vocals (about a minute). vocals.ogg keeps the lead, the backing vocals move to song.ogg,
       so they keep playing when you miss. Doubled leads and close harmonies don't always split cleanly. The current files are kept, so you can put them back,
       and undoing the commit removes everything as before.</p><div class="status-msg" id="backing-msg"></div></div>`;
 }
@@ -328,6 +338,15 @@ function wireBacking(source, e) {
       await waitJob(job, step => msg(`Moving the backing vocals (${step}…)`));
       await refresh(`song:${source}`);
     } catch (err) { msg(err.message, true); move.disabled = false; }
+  };
+  const prep = $("#backing-prepare-one");
+  if (prep) prep.onclick = async () => {
+    prep.disabled = true; msg("Splitting lead and backing vocals… (about 30 seconds; longer the first time, while the model loads)");
+    try {
+      const { job } = await api("backing/prepare-one", { source });
+      const { folder } = await waitJob(job, step => msg(`Preparing (${step}…)`));
+      await refresh(folder ? `folder:${folder}` : `song:${source}`);
+    } catch (err) { msg(err.message, true); prep.disabled = false; }
   };
   const undo = $("#backing-undo");
   if (undo) undo.onclick = async () => {
@@ -350,15 +369,18 @@ function renderBackingScan() {
   const likely = committed.filter(([, e]) => e.backing?.verdict === "likely" && !e.backing?.moved)
     .sort((a, b) => b[1].backing.backing_db - a[1].backing.backing_db);
   const moved = committed.filter(([, e]) => e.backing?.moved).length;
+  const toEditAgain = committed.filter(([source, e]) => e.backing?.moved && !stagedSources.has(source)).length;
+  const committable = unflagged.filter(s => !s.again);
   const toPrepare = likely.filter(([source]) => !stagedSources.has(source)).length;
   box.innerHTML = `
     <div class="row">
       <button class="btn" id="backing-start" ${p.running ? "disabled" : ""}>Check committed songs</button>
       <button class="btn" id="backing-prepare" ${p.running || !toPrepare ? "disabled" : ""}>Prepare ${toPrepare || ""} likely song${toPrepare === 1 ? "" : "s"} for review</button>
-      <button class="btn" id="backing-commit-all" ${p.running || !unflagged.length ? "disabled" : ""}>Commit all ${unflagged.length || ""} unflagged</button>
+      <button class="btn" id="backing-commit-all" ${p.running || !committable.length ? "disabled" : ""}>Commit all ${committable.length || ""} unflagged</button>
+      <button class="btn" id="backing-prepare-again" ${p.running || !toEditAgain ? "disabled" : ""}>Prepare ${toEditAgain || ""} moved song${toEditAgain === 1 ? "" : "s"} to edit again</button>
       <button class="btn" id="backing-stop" ${p.running ? "" : "disabled"}>Stop</button>
     </div>
-    <p class="note">${p.running && p.job === "prepare" ? `Preparing${p.current ? ` <b>${esc(p.current)}</b>` : ""}: ${p.done || 0} of ${p.total || 0} done
+    <p class="note">${p.running && p.job?.startsWith("prepare") ? `Preparing${p.job === "prepare-again" ? " to edit again" : ""}${p.current ? ` <b>${esc(p.current)}</b>` : ""}: ${p.done || 0} of ${p.total || 0} done
         (about 30 seconds each); they appear under “Backing vocals to review” on the left as they're ready.`
       : p.running ? `Checking${p.current ? ` <b>${esc(p.current)}</b>` : ""}: ${p.done || 0} of ${p.total || 0} done, ${p.likely || 0} likely so far.`
       : `${checked.length} of ${committed.length} committed songs checked · ${likely.length} likely to have backing vocals · ${moved} moved.`}
@@ -366,7 +388,9 @@ function renderBackingScan() {
       ${!p.running && (p.failed || []).length ? `<span class="warn">Couldn't prepare: ${esc(p.failed.join("; "))}</span>` : ""}</p>
     ${staged.length ? `<p class="note">${staged.length} prepared split${staged.length === 1 ? "" : "s"} waiting under “Backing vocals to review”
       (${staged.length - unflagged.length} flagged: the lead seems to be missing where the chart has singing, so listen to those, and fix them with “Edit lead and backing”).
-      Commit all writes the unflagged ones without listening; each can still be put back from its song's page.</p>` : ""}
+      Commit all writes the unflagged ones without listening (not the ones prepared to edit again); each can still be put back from its song's page.</p>` : ""}
+    ${moved ? `<p class="note">Songs whose backing vocals were already moved can be split again from the kept originals, to edit which parts are
+      lead or backing: “Prepare moved songs to edit again” (unedited ones first), or “Edit again” on a song's page.</p>` : ""}
     <div class="status-msg" id="backing-msg"></div>
     ${likely.length ? `<details ${likely.length <= 30 ? "open" : ""}><summary style="text-transform:none;letter-spacing:0">Likely to have backing vocals (${likely.length}), most first</summary>
       <table style="margin-top:6px"><thead><tr><th>Song</th><th>Backing vs vocal track</th><th></th></tr></thead><tbody>
@@ -379,8 +403,12 @@ function renderBackingScan() {
     try { await api("backing/prepare", {}); await refresh(); }
     catch (err) { const m = $("#backing-msg"); m.textContent = err.message; m.className = "status-msg err"; }
   };
+  $("#backing-prepare-again").onclick = async () => {
+    try { await api("backing/prepare-again", {}); await refresh(); }
+    catch (err) { const m = $("#backing-msg"); m.textContent = err.message; m.className = "status-msg err"; }
+  };
   $("#backing-commit-all").onclick = async () => {
-    if (!confirm(`Commit all ${unflagged.length} unflagged backing-vocal splits without listening to them?`)) return;
+    if (!confirm(`Commit all ${committable.length} unflagged backing-vocal splits without listening to them?`)) return;
     const m = $("#backing-msg");
     try {
       const r = await api("backing/commit-all", {});
@@ -442,6 +470,15 @@ function decideCard(s, added, songFolder) {
     ? `adds notes.mid (converted from notes.chart, with the vocals) and replaces song.ini, keeping the originals as
        song.ini.orig and notes.chart.orig (so the game doesn't read the .chart instead)`
     : "replaces notes.mid and song.ini with the versions that have the vocals, keeping the originals as .orig";
+  if (s.kind === "backing" && s.again) {
+    return `<div class="card">
+      <h3>Decide</h3>
+      <div class="row"><button class="btn primary" id="commit">Commit: replace vocals.ogg and song.ogg</button><button class="btn" id="skip">Discard</button></div>
+      <p class="note">Commit replaces vocals.ogg and song.ogg in <b>${esc(songFolder)}</b> with this split and your edits. The originals stay kept as
+        <code>vocals.ogg.prebacking</code> and <code>song.ogg.prebacking</code>, so putting them back from the song's page still works.
+        Discard leaves the song folder as it is now.</p>
+      <div class="status-msg" id="decide-msg"></div></div>`;
+  }
   if (s.kind === "backing") {
     return `<div class="card">
       <h3>Decide</h3>
@@ -501,7 +538,8 @@ function render() {
 
   $("#main").innerHTML = `
     <h2>${esc(s.song)}</h2>
-    <div class="meta">${isBacking ? "Committed earlier · its vocals.ogg split into lead and backing vocals, waiting for you to commit or discard it"
+    <div class="meta">${isBacking && s.again ? `Backing vocals moved earlier · split again from the kept originals${(s.edits || []).length ? ", with the edits you committed" : ""}, to edit again`
+      : isBacking ? "Committed earlier · its vocals.ogg split into lead and backing vocals, waiting for you to commit or discard it"
       : isDraft ? "Committed earlier · vocals charted from its vocals.ogg, waiting for you to commit the chart"
       : `${esc(s.model)} · split in ${s.seconds}s${isBench ? " · accuracy test: mix of the song's real stems" : ""}`}</div>
     ${flags.length ? `<div class="card flags"><b>Worth a closer listen</b><ul>${flags.map(f => `<li>${esc(f)}</li>`).join("")}</ul>
@@ -509,7 +547,7 @@ function render() {
         : "Try a variant below: “fill from other” gives an instrument the model's unclassified audio while it is charted."}</div></div>` : ""}
     ${isBench || isBacking ? "" : vocalsCard(s)}
     ${isBacking ? `<div class="card"><b>Listen before committing</b><p class="note" style="margin:4px 0 0">Solo <b>Vocals</b> to hear what's left as the lead,
-      and under Raw model outputs solo <b>vocals: backing</b> to hear what moves to song.ogg (<b>vocals</b> there is vocals.ogg as it is now).
+      and under Raw model outputs solo <b>vocals: backing</b> to hear what moves to song.ogg (<b>vocals</b> there is ${s.again ? "the original vocals.ogg, before the backing vocals were moved" : "vocals.ogg as it is now"}).
       Hold-to-miss isn't simulated for vocals: mute Vocals to hear what plays when you miss. Doubled leads, duets and close harmonies don't always split cleanly.</p></div>` : ""}
     <div class="card transport row">
       <button class="btn primary" id="play">Play</button>

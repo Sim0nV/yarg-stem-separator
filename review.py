@@ -429,15 +429,20 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             if action == "queue/start":
                 QUEUE.start(self.staging, library.load_settings(self.staging))
                 return self.send_json({"ok": True})
-            if action in ("backing/scan", "backing/prepare"):
+            if action in ("backing/scan", "backing/prepare", "backing/prepare-again"):
                 if library._backing_scan.locked():
                     raise ValueError("a backing-vocals job is already running")
-                work = library.scan_backing if action == "backing/scan" else library.prepare_backing
+                work = {"backing/scan": library.scan_backing, "backing/prepare": library.prepare_backing,
+                        "backing/prepare-again": lambda st: library.prepare_backing(st, again=True)}[action]
                 backing_job_in_background(work, self.staging)
                 return self.send_json({"ok": True})
             if action == "backing/commit":
                 return self.send_json({"ok": True, "record": library.commit_backing(
                     self.staging, self.staged_folder(body.get("folder")))})
+            if action == "backing/prepare-one":
+                source = self.known_source(body.get("source"))
+                return self.send_json({"job": start_job(lambda job: library.prepare_one_backing(
+                    self.staging, source, log=lambda step: job.update(step=step)))})
             if action == "backing/edits":
                 return self.send_json({"ok": True, "edits": library.save_backing_edits(
                     self.staging, self.staged_folder(body.get("folder")), body.get("edits") or [])})
