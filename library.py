@@ -194,6 +194,8 @@ def scan(roots, staging, retry_failed=False):
     {status: [names]} for found songs that won't be split, e.g. ones you skipped)."""
     sync_staged(staging)
     found = list(find_songs(roots))
+    official = [d for d in found if stemsplit.official_chart(d)]  # never split, whatever their status
+    found = [d for d in found if d not in official]
     cons = {}
     for path in find_cons(roots):  # inspect each CON once; re-inspect only if the file changes
         st = path.stat()
@@ -202,7 +204,8 @@ def scan(roots, staging, retry_failed=False):
         cache = state.setdefault("cons", {})
     for key, (size, mtime) in cons.items():
         c = cache.get(key)
-        if not c or c.get("size") != size or c.get("mtime") != mtime:
+        if (not c or c.get("size") != size or c.get("mtime") != mtime
+                or (c.get("status") == "convertible" and "charter" not in c)):  # looked at before charters were
             cache[key] = {**con.inspect(key), "size": size, "mtime": mtime}
     con_counts = {}
     with edit_state(staging) as state:
@@ -218,7 +221,8 @@ def scan(roots, staging, retry_failed=False):
                 if e["status"] == "pending" or (retry_failed and e["status"] == "failed")]
         # Found this time but not going to be split: say why, so the count isn't a mystery.
         found_keys = [str(d) for d in found] + [k for k, v in state["cons"].items() if v["status"] == "convertible"]
-        held = {}
+        held = {"official": [d.name for d in official]} if official else {}
+        todo = [s for s in todo if s not in official and state["cons"].get(str(s), {}).get("status") != "official"]
         for key in found_keys:
             e = state["songs"].get(key, {})
             if e.get("status") in ("skipped", "split", "failed") and Path(key) not in todo:
@@ -230,6 +234,7 @@ def scan(roots, staging, retry_failed=False):
 def describe_held(held):
     labels = {"skipped": ("you skipped earlier", "un-skip under Skipped on the left to split it"),
               "split": ("already split and waiting for your review", ""),
+              "official": ("charted by Harmonix or Neversoft", ""),
               "failed": ("failed before", "tick “Retry songs that failed before” to try again")}
     parts = []
     for status, names in sorted(held.items()):
@@ -347,7 +352,8 @@ def split_new_backing(staging, folder, report, log=print):
 def describe_cons(counts):
     labels = {"convertible": "single-mix, will be split", "encrypted": "encrypted audio, skipped",
               "multitrack": "already have separate tracks, skipped", "pack": "multi-song packs, skipped",
-              "unsupported": "unreadable, skipped"}
+              "unsupported": "unreadable, skipped",
+              "official": "charted by Harmonix or Neversoft, skipped"}
     return "; ".join(f"{n} {labels.get(k, k)}" for k, n in sorted(counts.items()))
 
 
@@ -883,6 +889,9 @@ def _committed_folder(staging, source, e=None):
     if record is None:
         raise ValueError(f"{song_dir.name} has no commit record")
     ours = set(record.get("files", [])) | {record.get("replaced")}
+    official = stemsplit.official_chart(song_dir)
+    if official:
+        raise ValueError(f"charted by {official}: its backing vocals aren't split")
     missing = [n for n in BACKING_FILES if n not in ours or not (song_dir / n).is_file()]
     if missing:
         raise ValueError(f"{song_dir.name} has no {' or '.join(missing)} from its commit")
