@@ -183,7 +183,7 @@ function renderNav() {
       ? "♪ vocals charted, waiting for you to commit" : `<span class="warn">♪ has vocals.ogg, no vocal part</span>`)) +
     section("Backing vocals to review", backingStaged.length, backingStaged.map(b => navButton(`folder:${b.folder}`, backingName(b),
       (b.again ? "↺ committed before · " : b.kind === "split" ? "new song · " : "") + ((b.edits || []).length ? `✎ ${b.edits.length} edit${b.edits.length === 1 ? "" : "s"}`
-      : (b.flags || []).length ? `<span class="warn">⚠ lead may be missing in places</span>` : `backing vocals ${b.backing_db} dB vs the vocal track`)) +
+      : leadFlagged(b) ? `<span class="warn">⚠ lead may be missing in places</span>` : `backing vocals ${b.backing_db} dB vs the vocal track`)) +
       (b.kind === "split" ? songButtons([{ ...lib.state[b.source], source: b.source }], b.folder) : "")).join("")) +
     section("Failed", failed.length, simple(failed, e => `<span class="warn">${esc(e.error || "")}</span>`)) +
     section("Committed", committed.length, simple(committed, e => esc(e.variant || "") + backingNote(e)), false) +
@@ -209,6 +209,7 @@ function vocalsUndecided(entry, base) {
 }
 
 // Everything under "Backing vocals to review": committed songs' splits, and new songs' lead/backing variants.
+const leadFlagged = b => (b.flags || []).some(f => f.startsWith("vocals:"));  // a new song's other stems may be flagged too
 const backingName = b => b.kind === "split" ? lib.state[b.source]?.name || b.variant_of : b.song;
 function backingQueue() {
   return lib.songs.filter(s => s.kind === "backing" || (s.kind === "split" && lib.state[s.source]?.status === "split" &&
@@ -967,7 +968,7 @@ function newBackingCard(s) {
     ${s.has_before ? "The stems with the vocals together are kept in the song folder, so you can put them back or edit again after committing." : ""}</p></div>`;
   const v = !s.variant_of && backingVariant(lib.state[s.source], s.source);
   return v ? `<div class="card"><b>This song likely has backing vocals</b>
-    <p style="margin:4px 0 8px">A version with the lead in vocals.ogg and the backing vocals in song.ogg is prepared${(v.flags || []).length ? `, but <span class="warn">the lead may be missing in places</span>` : ""}.
+    <p style="margin:4px 0 8px">A version with the lead in vocals.ogg and the backing vocals in song.ogg is prepared${leadFlagged(v) ? `, but <span class="warn">the lead may be missing in places</span>` : ""}.
       This page is the plain split, with all the singing in vocals.ogg.</p>
     <button class="btn primary" id="open-backing">Listen to the lead/backing version</button></div>` : "";
 }
