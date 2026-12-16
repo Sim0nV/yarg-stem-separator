@@ -371,11 +371,10 @@ def set_instrumental(staging, source, value):
 
 
 def commit_ready(staging):
-    """Commit every unflagged song waiting for review. Returns (committed, errors).
+    """Commit the plain split of every unflagged song waiting for review. Returns (committed, errors).
 
-    That is the plain split, or for a song found to have backing vocals, the variant prepared with them
-    in song.ogg. If that variant is flagged (and wasn't edited), the song is left for review. So are
-    songs with no vocals charted, unless marked as instrumentals."""
+    Songs with a lead/backing split prepared are left for review (the page lists them under "Backing vocals
+    to review"). So are songs with no vocals charted, unless marked as instrumentals."""
     committed, errors = [], []
     manifests = staged_folders(staging)
     for source, e in list(load_state(staging)["songs"].items()):
@@ -383,14 +382,11 @@ def commit_ready(staging):
             continue
         if vocals_undecided(e, manifests.get(e["staged"])):
             continue
-        folder = e["staged"]
         variant = (e.get("backing") or {}).get("variant")
         if variant in manifests and manifests[variant]["source"] == source:
-            folder = variant
-            if manifests[variant].get("flags") and not manifests[variant].get("edits"):
-                continue
+            continue
         try:
-            commit(staging, folder)
+            commit(staging, e["staged"])
             committed.append(e["name"])
         except (ValueError, OSError) as err:
             errors.append(f"{e['name']}: {err}")

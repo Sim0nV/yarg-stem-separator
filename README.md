@@ -145,10 +145,10 @@ have). For AMD cards, the ROCm driver must already be installed (AMD supports Ub
 
 With *Check new songs for backing vocals* on (default), each newly split song's vocals are
 sampled for backing vocals. If it likely has them, a version with the lead in vocals.ogg and
-the backing vocals in song.ogg is prepared next to the plain split. The song's page links to it, and
-there you can fix it under **Edit lead and backing** before committing (see below for how edits
-work). **Commit all unflagged** commits that version for those songs; if it's flagged because
-the lead seems to go missing, the song is left for you to review. The stems with the vocals together
+the backing vocals in song.ogg is prepared next to the plain split, and the song is listed under
+*Backing vocals to review* instead of *Ready to review*. There you can fix it under **Edit lead and
+backing** before committing (see below for how edits work), or commit the plain split listed below it.
+The *Commit all* buttons leave these songs for you. The stems with the vocals together
 are kept in the song folder, so the backing vocals can be put back or edited again after committing.
 On the command line, `queue --no-backing` turns this off.
 
