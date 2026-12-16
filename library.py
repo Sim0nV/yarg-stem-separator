@@ -164,7 +164,8 @@ def find_songs(roots):
 
 # ---------------------------------------------------------------- settings
 
-DEFAULT_SETTINGS = {"roots": [], "model": stemsplit.DEFAULT_MODEL, "auto_variants": True, "retry_failed": False,
+DEFAULT_SETTINGS = {"roots": [], "model": stemsplit.DEFAULT_MODEL, "auto_variants": True, "auto_backing": True,
+                    "retry_failed": False,
                     "charter_name": ""}  # added to song.ini's charter credits for charts made or fixed here
 
 
@@ -259,10 +260,11 @@ def suggested_fill(report):
 
 
 def run_queue(roots, staging, model=stemsplit.DEFAULT_MODEL, retry_failed=False, limit=0, auto_variants=True,
-              log=print, progress=None, should_stop=lambda: False):
+              log=print, progress=None, should_stop=lambda: False, auto_backing=True):
     """Split every pending song under roots. Safe to interrupt; re-running carries on.
 
     auto_variants: for flagged songs, also build a "fill from other + gated song" variant.
+    auto_backing: for songs that likely have backing vocals, also build a lead/backing variant.
     progress(dict) is called before each song and at the end; should_stop() is checked between songs.
     """
     staging = Path(staging)
@@ -305,8 +307,9 @@ def run_queue(roots, staging, model=stemsplit.DEFAULT_MODEL, retry_failed=False,
         for flag in report["flags"]:
             log(f"   ! {flag}")
         stats["flagged"] += bool(report["flags"])
+        backing = split_new_backing(staging, folder, report, log) if auto_backing else None
         with edit_state(staging) as state:
-            set_song(state, song_dir, status="split", staged=folder, flags=report["flags"], error=None)
+            set_song(state, song_dir, status="split", staged=folder, flags=report["flags"], error=None, backing=backing)
         fill = suggested_fill(report) if auto_variants and report["flags"] else []
         if fill:
             try:
@@ -321,6 +324,26 @@ def run_queue(roots, staging, model=stemsplit.DEFAULT_MODEL, retry_failed=False,
     return stats
 
 
+def split_new_backing(staging, folder, report, log=print):
+    """Check a newly split song for backing vocals; if it likely has them, build the variant with the lead
+    in vocals.ogg and the backing vocals in song.ogg. Returns what to keep in the state as "backing"."""
+    raw = Path(staging) / folder / "raw" / "vocals.ogg"
+    if not report["stems"].get("vocals", {}).get("kept") or not raw.exists():
+        return None
+    try:
+        probe = stemsplit.probe_backing(*stemsplit.read_audio(raw))
+        probe.update(verdict=backing_verdict(probe), checked=_now())
+        if probe["verdict"] == "likely":
+            probe["variant"] = stemsplit.remix(Path(staging) / folder, backing=True)
+            log("   likely has backing vocals: prepared a variant with them in song.ogg")
+        return probe
+    except Exception as e:  # the plain split is fine without it
+        log(f"   (could not check or split the backing vocals: {e})")
+        return None
+    finally:
+        stemsplit.unload_backing_model()
+
+
 def describe_cons(counts):
     labels = {"convertible": "single-mix, will be split", "encrypted": "encrypted audio, skipped",
               "multitrack": "already have separate tracks, skipped", "pack": "multi-song packs, skipped",
@@ -331,7 +354,8 @@ def describe_cons(counts):
 def cmd_queue(args):
     try:
         run_queue(args.roots, args.staging, args.model, args.retry_failed, args.limit,
-                  auto_variants=not args.no_variants, log=lambda m: print(m, flush=True))
+                  auto_variants=not args.no_variants, auto_backing=not args.no_backing,
+                  log=lambda m: print(m, flush=True))
     except KeyboardInterrupt:
         print("\nStopped. Run the same command again to carry on where it left off.")
 
@@ -347,9 +371,11 @@ def set_instrumental(staging, source, value):
 
 
 def commit_ready(staging):
-    """Commit the plain split of every unflagged song waiting for review. Returns (committed, errors).
+    """Commit every unflagged song waiting for review. Returns (committed, errors).
 
-    Songs with no vocals charted are left for review too, unless marked as instrumentals."""
+    That is the plain split, or for a song found to have backing vocals, the variant prepared with them
+    in song.ogg. If that variant is flagged (and wasn't edited), the song is left for review. So are
+    songs with no vocals charted, unless marked as instrumentals."""
     committed, errors = [], []
     manifests = staged_folders(staging)
     for source, e in list(load_state(staging)["songs"].items()):
@@ -357,8 +383,14 @@ def commit_ready(staging):
             continue
         if vocals_undecided(e, manifests.get(e["staged"])):
             continue
+        folder = e["staged"]
+        variant = (e.get("backing") or {}).get("variant")
+        if variant in manifests and manifests[variant]["source"] == source:
+            folder = variant
+            if manifests[variant].get("flags") and not manifests[variant].get("edits"):
+                continue
         try:
-            commit(staging, e["staged"])
+            commit(staging, folder)
             committed.append(e["name"])
         except (ValueError, OSError) as err:
             errors.append(f"{e['name']}: {err}")
@@ -404,7 +436,8 @@ def commit(staging, folder):
         raise ValueError(f"{song_file} has changed since it was split; re-split it first")
     new_files = sorted(p.name for p in staged.glob("*.ogg") if not p.name.startswith("original."))
     # song.ogg may only be overwritten when it is the file being replaced
-    clash = [n for n in new_files if n != song_file and (song_dir / n).exists()]
+    before = _before_backing(staged, m)
+    clash = [n for n in new_files + list(before) if n != song_file and (song_dir / n).exists()]
     if clash or stemsplit.existing_stems(song_dir):
         raise ValueError(f"song folder already has files that would be overwritten: {', '.join(clash or stemsplit.existing_stems(song_dir))}")
     chart = _generated_chart(m)
@@ -417,7 +450,7 @@ def commit(staging, folder):
         for name in new_files:
             shutil.copy2(staged / name, song_dir / (name + TMP_SUFFIX))
             tmp.append(name)
-        for name, src in chart:
+        for name, src in [*chart, *before.items()]:
             shutil.copy2(src, song_dir / (name + TMP_SUFFIX))
             tmp.append(name)
         song.rename(song_dir / backup)
@@ -433,10 +466,12 @@ def commit(staging, folder):
     if chart:
         record["chart_backups"] = chart_backups
         record["files"] += [n for n, _ in chart if n not in chart_backups]
+    _record_backing(record, m, before)
     (song_dir / RECORD_NAME).write_text(json.dumps(record, indent=2), encoding="utf-8")
     with edit_state(staging) as state:
         set_song(state, song_dir, status="committed", staged=None, variant=record["variant"],
                  files=record["files"], flags=m.get("flags", []))
+        _state_backing(state["songs"][str(song_dir)], record, m)
     _remove_staged(staging, song_dir)
     return record
 
@@ -486,6 +521,34 @@ def _variant_label(m):
     return variant
 
 
+def _before_backing(staged, m):
+    """For a variant with the backing vocals in song.ogg: {file name to keep: the stem as it was before},
+    so the committed song's backing vocals can be put back or edited again (see commit_backing).
+    Also writes the variant's edits into its files."""
+    src = {n + BACKING_SUFFIX: staged / "before" / n for n in BACKING_FILES}
+    if not m.get("backing_model") or not all(p.exists() for p in src.values()):
+        return {}
+    if m.get("edits"):
+        apply_backing_edits(staged, m)
+    return src
+
+
+def _record_backing(record, m, before):
+    if before:
+        record["backing"] = {"moved": _now(), "model": m["backing_model"], "edits": m.get("edits") or [],
+                             "backups": {n: n + BACKING_SUFFIX for n in BACKING_FILES}}
+        record["files"] += [n for n in before if n not in record["files"]]
+
+
+def _state_backing(entry, record, m):
+    """Carry the check done when the song was split over to the committed song."""
+    b = {k: v for k, v in (entry.get("backing") or {}).items() if k != "variant"}
+    if record.get("backing"):
+        b.update(moved=record["backing"]["moved"], moved_db=m.get("backing_db"), edited=len(m.get("edits") or []),
+                 edits_kept=True)
+    entry["backing"] = b or None
+
+
 def _commit_con(staging, staged, m):
     """Create a song folder next to the CON from the staged split, then move the CON to the backup folder."""
     info = m["con"]
@@ -504,6 +567,7 @@ def _commit_con(staging, staged, m):
     shutil.rmtree(building, ignore_errors=True)
     building.mkdir()
     created, chart = [], dict(_generated_chart(m))
+    before = _before_backing(staged, m)
     try:
         for extra in ("notes.mid", "song.ini", "album.png"):
             src = chart.get(extra, work / extra)
@@ -514,6 +578,8 @@ def _commit_con(staging, staged, m):
             if not p.name.startswith("original."):
                 shutil.copy2(p, building / p.name)
                 created.append(p.name)
+        for name, src in before.items():
+            shutil.copy2(src, building / name)
         backup_dir = con_backup_dir(staging) / hashlib.sha1(str(con_path).encode()).hexdigest()[:8]
         backup_dir.mkdir(parents=True, exist_ok=True)
         backup = backup_dir / con_path.name
@@ -529,10 +595,12 @@ def _commit_con(staging, staged, m):
         raise
     record = {"committed": _now(), "variant": _variant_label(m), "model": m.get("model"), "files": created,
               "con": {"original": str(con_path), "backup": str(backup)}}
+    _record_backing(record, m, before)
     (target / RECORD_NAME).write_text(json.dumps(record, indent=2), encoding="utf-8")
     with edit_state(staging) as state:
         set_song(state, con_path, status="committed", staged=None, variant=record["variant"], files=created,
                  flags=m.get("flags", []), folder=str(target), con_backup=str(backup))
+        _state_backing(state["songs"][str(con_path)], record, m)
     _remove_staged(staging, con_path)
     return record
 
@@ -802,8 +870,6 @@ BACKING_FILES = ("vocals.ogg", "song.ogg")
 # matched full-song splits; songs well below it had at most faint harmonies or bleed.
 BACKING_LIKELY_DB = -10.0
 BACKING_LIKELY_SHARE = 0.3
-# A prepared split is flagged when the lead is audible in less than this share of the charted singing.
-BACKING_FLAG_COVERAGE = 0.6
 _backing_scan = threading.Lock()
 _backing_stop = threading.Event()
 backing_progress = {}
@@ -984,12 +1050,9 @@ def stage_backing(staging, source, log=print, keep_loaded=False):
                 report[stem]["chart_coverage"] = stemsplit.coverage(stemsplit.activity(new[yarg], mix, sr), spans[stem])
         report["vocals"]["reason"] = "lead vocals only"
         flags = []
-        if "vocals" in spans:  # lead singing the model took for backing shows as charted time with no lead
+        if "vocals" in spans:
             before = stemsplit.coverage(stemsplit.activity(audio["vocals"], mix, sr), spans["vocals"])
-            after = report["vocals"].get("chart_coverage")
-            if before is not None and after is not None and after < BACKING_FLAG_COVERAGE and after <= before - 0.2:
-                flags.append(f"vocals: the lead is audible in only {after:.0%} of the charted singing (vocals.ogg now: "
-                             f"{before:.0%}); the model may have taken lead singing for backing vocals")
+            flags = stemsplit.lead_flags(before, report["vocals"].get("chart_coverage"))
         report["other"] = {"file": "song", "kept": True, "reason": f"song.ogg with the backing vocals added ({level} dB vs the vocal track)"}
         activity = {n: stemsplit.activity(x, mix, sr) for n, x in new.items()}
         activity.update({"raw/vocals": stemsplit.activity(audio["vocals"], mix, sr),
@@ -1072,22 +1135,31 @@ def _smooth(x, n):
 
 
 def save_backing_edits(staging, folder, edits):
-    staged, m = _staged_backing(staging, folder)
+    staged = Path(staging) / folder
+    m = stemsplit.read_manifest(staged)
+    if not backing_variant_editable(staged, m):
+        staged, m = _staged_backing(staging, folder)
     m["edits"] = clean_edits(edits)
     (staged / "manifest.json").write_text(json.dumps(m, indent=2), encoding="utf-8")
     return m["edits"]
 
 
+def backing_variant_editable(staged, m):
+    """True for a variant of a new split whose vocals are exactly the model's lead and backing."""
+    return bool(m and m.get("kind") == "split" and m.get("backing_model") and (staged / BEFORE_SONG).exists()
+                and m.get("song_gate_db") is None and "vocals" not in m.get("fill", []))
+
+
 def apply_backing_edits(staged, m):
     """Rebuild the staged vocals.ogg and song.ogg from the model's lead/backing and the edits."""
-    song_dir = Path(m["song_dir"])
-    before = staged / BEFORE_SONG if (staged / BEFORE_SONG).exists() else song_dir / "song.ogg"
+    raw = staged / "raw" if (staged / "raw").exists() else staged.parent / m["raw_from"] / "raw"
+    before = staged / BEFORE_SONG if (staged / BEFORE_SONG).exists() else Path(m["song_dir"]) / "song.ogg"
     if before != staged / BEFORE_SONG and (m.get("again") or _sha1(before) != m["sha1"]["song.ogg"]):
         raise ValueError("song.ogg changed since this was prepared; discard it and prepare it again")
     song, sr = stemsplit.read_audio(before)
     frames, channels = len(song), song.shape[1]
-    lead = stemsplit.fit_length(stemsplit.read_audio(staged / "raw" / f"{stemsplit.LEAD}.ogg")[0], frames, channels)
-    back = stemsplit.fit_length(stemsplit.read_audio(staged / "raw" / f"{stemsplit.BACKING}.ogg")[0], frames, channels)
+    lead = stemsplit.fit_length(stemsplit.read_audio(raw / f"{stemsplit.LEAD}.ogg")[0], frames, channels)
+    back = stemsplit.fit_length(stemsplit.read_audio(raw / f"{stemsplit.BACKING}.ogg")[0], frames, channels)
     a, b = edit_curves(m.get("edits") or [], frames, sr)
     stemsplit.write_ogg(staged / "vocals.ogg", lead * a + back * b, sr)
     stemsplit.write_ogg(staged / "song.ogg", song + lead * (1 - a) + back * (1 - b), sr)

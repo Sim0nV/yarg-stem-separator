@@ -176,7 +176,7 @@ class QueueRunner:
     def _run(self, staging, settings):
         try:
             library.run_queue(settings["roots"], staging, settings["model"], settings["retry_failed"],
-                              auto_variants=settings["auto_variants"], log=self._log,
+                              auto_variants=settings["auto_variants"], auto_backing=settings["auto_backing"], log=self._log,
                               progress=self._progress, should_stop=lambda: self.stop_requested)
         except Exception as e:
             traceback.print_exc()
@@ -309,6 +309,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             data.update(folder=folder, raw_folder=raw_folder,
                         files=sorted(p.stem for p in path.glob("*.ogg") if p.stem != "original"),
                         original_file=data.get("original_file", "original.ogg"),
+                        has_before=library.backing_variant_editable(path, data),
                         truth=[], raw=sorted(p.stem for p in (self.staging / raw_folder / "raw").glob("*.ogg")))
             songs.append(data)
         for folder, data in library.staged_folders(self.staging, kinds=("vocals", "backing")).items():
@@ -496,7 +497,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             if len(name) > 60 or any(c in name for c in "=[],"):
                 raise ValueError("a charter name can't be longer than 60 characters or contain = [ ] or a comma")
             settings["charter_name"] = name
-        for key in ("auto_variants", "retry_failed"):
+        for key in ("auto_variants", "auto_backing", "retry_failed"):
             if key in body:
                 settings[key] = bool(body[key])
         library.save_settings(self.staging, settings)
