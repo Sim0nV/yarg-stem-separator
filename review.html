@@ -39,6 +39,7 @@
   .flags ul { margin: 4px 0 0; padding-left: 18px; }
   .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
   .transport input[type=range] { flex: 1; min-width: 160px; }
+  a.btn { text-decoration: none; }
   .btn { padding: 7px 14px; border-radius: 6px; border: 1px solid var(--line); background: var(--panel); color: var(--text);
     font: inherit; cursor: pointer; }
   .btn:disabled { opacity: .5; cursor: default; }
@@ -94,7 +95,7 @@
 </head>
 <body>
 <div class="app">
-  <nav><h1>Stem Review</h1><div class="summary" id="summary"></div><div id="charter-prompt"></div><a class="btn navtop" href="/doctor" style="display:block;text-decoration:none">🩺 Chart doctor</a><button class="btn navtop" data-key="setup">⚙ Library &amp; splitting</button><button class="btn navtop" data-key="open">📂 Open a song folder</button><div id="songs"></div></nav>
+  <nav><h1>Stem Review</h1><div class="summary" id="summary"></div><div id="charter-prompt"></div><a class="btn navtop" href="/doctor" style="display:block;text-decoration:none">🩺 Chart doctor</a><a class="btn navtop" href="/editor" style="display:block;text-decoration:none">🥁 Chart editor: drums and vocals</a><button class="btn navtop" data-key="setup">⚙ Library &amp; splitting</button><button class="btn navtop" data-key="open">📂 Open a song folder</button><div id="songs"></div></nav>
   <main id="main"><p class="loading">Loading…</p></main>
 </div>
 <script>
@@ -309,7 +310,7 @@ function renderEntry(source, e) {
       <p class="note">Removes it from the list on the left (and any vocal chart staged for it). The song folder isn't touched.</p>`}`,
   };
   $("#main").innerHTML = `<h2>${esc(e.name)}</h2><div class="meta">${esc(source)}</div><div class="card">${actions[e.status] || ""}
-    <div class="status-msg" id="msg"></div></div>${["committed", "stems"].includes(e.status) ? committedVocalsCard(source, e) : ""}${e.status === "committed" ? backingCard(e, source) : ""}`;
+    <div class="status-msg" id="msg"></div></div>${["committed", "stems"].includes(e.status) ? committedChartCard(source, e) + committedVocalsCard(source, e) : ""}${e.status === "committed" ? backingCard(e, source) : ""}`;
   if (["committed", "stems"].includes(e.status)) wireVocals({ source, kind: "committed" });
   if (e.status === "committed") wireBacking(source, e);
   const resplit = $("#resplit");
@@ -514,11 +515,12 @@ function trackRow(name, label, statusHtml, info, group, chart, act) {
 }
 
 function decideCard(s, added, songFolder) {
-  const vc = s.vocals_chart, fromChart = vc?.source_file === "notes.chart";
+  const vc = s.vocals_chart || s.drums_chart, fromChart = vc?.source_file === "notes.chart";
+  const parts = [s.vocals_chart && "vocals", s.drums_chart && "drums"].filter(Boolean).join(" and ");
   const chartNote = !vc ? "" : fromChart
-    ? `adds notes.mid (converted from notes.chart, with the vocals) and replaces song.ini, keeping the originals as
+    ? `adds notes.mid (converted from notes.chart, with the ${parts}) and replaces song.ini, keeping the originals as
        song.ini.orig and notes.chart.orig (so the game doesn't read the .chart instead)`
-    : "replaces notes.mid and song.ini with the versions that have the vocals, keeping the originals as .orig";
+    : `replaces notes.mid and song.ini with the versions that have the ${parts}, keeping the originals as .orig`;
   if (s.kind === "backing" && s.again) {
     return `<div class="card">
       <h3>Decide</h3>
@@ -598,6 +600,7 @@ function render() {
       <div class="note">${isBacking ? "Solo Vocals and listen where the chart has singing: if the lead is gone there, discard this split."
         : "Try a variant below: “fill from other” gives an instrument the model's unclassified audio while it is charted."}</div></div>` : ""}
     ${isBench || isBacking ? "" : vocalsCard(s)}
+    ${isBench || isDraft ? "" : drumsCard(s)}
     ${!isBench && !isDraft ? newBackingCard(s) : ""}
     ${isBacking ? `<div class="card"><b>Listen before committing</b><p class="note" style="margin:4px 0 0">Solo <b>Vocals</b> to hear what's left as the lead,
       and under Raw model outputs solo <b>vocals: backing</b> to hear what moves to song.ogg (<b>vocals</b> there is ${s.again ? "the original vocals.ogg, before the backing vocals were moved" : "vocals.ogg as it is now"}).
@@ -654,7 +657,7 @@ function render() {
     miss.onpointerdown = () => { missHeld = true; update(); };
     miss.onpointerup = miss.onpointerleave = () => { missHeld = false; update(); };
   }
-  if (!isBench) { wireDecisions(s); wireVocals(s); }
+  if (!isBench) { wireDecisions(s); wireVocals(s); wireDrums(s); }
   drawTimelines();
   update();
 }
@@ -723,9 +726,9 @@ function vocalsCard(s) {
         <ul>${seekList(vc.unsure.map(u => [u.time, u.text]), x => x[1])}</ul>` : ""}
       ${vc.uncharted?.length ? `<div class="note">Singing with no lyrics charted (perhaps backing vocals, “oohs”, or lines missing from the lyrics):</div>
         <ul>${seekList(vc.uncharted, x => ` to ${fmt(x[1])}`)}</ul>` : ""}
-      <div class="row"><button class="btn" id="lyrics-show">Edit lyrics and chart again</button>${s.kind === "vocals" ? ""
+      <div class="row"><a class="btn primary" href="${editorUrl(s, "vocals")}">Edit notes, lyrics and timing</a>
+        <button class="btn" id="lyrics-show">Edit lyrics and chart again</button>${s.kind === "vocals" ? ""
         : `<button class="btn danger" id="vocals-remove">Remove the generated vocals</button>`}</div>
-      <p class="note">For fine-tuning, commit and open the chart in an editor such as Moonscraper or REAPER.</p>
       ${form}</div>`;
   }
   if (s.charted?.vocals !== false) return "";
@@ -743,6 +746,54 @@ function vocalsCard(s) {
     <div class="row"><button class="btn primary" id="lyrics-show" ${lib.vocals?.ok ? "" : "disabled"}>Add vocals from lyrics…</button>
       <button class="btn" id="instrumental">It's an instrumental</button></div>
     ${form}</div>`;
+}
+
+// ------------------------------------------------------------------ drums
+const editorUrl = (s, part) => `/editor?song=${encodeURIComponent(s.raw_from || s.folder)}&part=${part}`;
+
+function drumsCard(s) {
+  const dc = s.drums_chart, msg = `<div class="status-msg" id="drums-msg"></div>`;
+  if (dc) {
+    const c = dc.counts || {};
+    return `<div class="card vocals"><b>Drums charted automatically</b>
+      <p style="margin:4px 0 8px">${dc.notes} Expert notes (Hard ${c[2] ?? "–"}, Medium ${c[1] ?? "–"}, Easy ${c[0] ?? "–"}), from the separated drum track${dc.edited ? ", with your edits" : ""}.
+        ${dc.on_beat < .8 ? `<span class="warn">Many hits don't fall on the chart's beats, so its tempo map may be off: listen closely.</span>` : ""}
+        Listen with “Hear the chart” in the editor and fix what's wrong before committing: kicks, snares and hi-hats are usually right; cymbals and toms get mixed up more often.</p>
+      <div class="row"><a class="btn primary" href="${editorUrl(s, "drums")}">Check and edit the drums</a>
+        <button class="btn" id="drums-chart">Chart them again</button><button class="btn danger" id="drums-remove">Remove the generated drums</button></div>${msg}</div>`;
+  }
+  if (s.charted?.drums !== false || !s.raw.includes("drums")) return "";
+  const level = s.stems?.drums?.level_db;
+  return `<div class="card vocals"><b>No drums are charted for this song</b>
+    <p style="margin:4px 0 8px">${level !== undefined && level < -35 ? "The model heard almost no drums, so it probably has none."
+      : "They can be charted from its drum track: pro drums on all four difficulties, which you can then edit."}</p>
+    ${lib.drums?.ok ? "" : `<p class="note warn">${esc(lib.drums?.why || "")}</p>`}
+    <button class="btn ${level < -35 ? "" : "primary"}" id="drums-chart" ${lib.drums?.ok ? "" : "disabled"}>Chart the drums</button>${msg}</div>`;
+}
+function wireDrums(s) {
+  const run = async (action, working) => {
+    const m = $("#drums-msg"); document.querySelectorAll(".vocals button, #commit, #skip, #build").forEach(b => b.disabled = true);
+    stop(); m.textContent = working; m.className = "status-msg";
+    try { const { job } = await api(action, { folder: s.folder }); await waitJob(job, t => m.textContent = `${working} (${t}…)`); await refresh(cur === s ? `song:${s.source}` : undefined); }
+    catch (err) { m.textContent = err.message; m.className = "status-msg err"; document.querySelectorAll(".vocals button, #commit, #skip, #build").forEach(b => b.disabled = false); }
+  };
+  const chart = $("#drums-chart"), remove = $("#drums-remove");
+  if (chart) chart.onclick = () => (!s.drums_chart?.edited || confirm("Chart the drums again? Your edits to them are lost.")) && run("drums", "Charting the drums");
+  if (remove) remove.onclick = () => confirm("Remove the generated drums? The drums go back into song.ogg.") && run("drums/remove", "Removing the generated drums");
+}
+// A committed song's chart: what can be edited, and drums that were charted here or are missing.
+function committedChartCard(source, e) {
+  const edit = part => `/editor?song=${encodeURIComponent(source)}&part=${part}`;
+  if (e.drums_added) return `<div class="card"><b>Drums charted automatically</b>
+    <p style="margin:4px 0 8px">From its drum track${e.vocals_added ? ", along with the vocals" : ""}. The song's own chart is kept as <code>.orig</code>.</p>
+    <div class="row"><a class="btn primary" href="${edit("drums")}">Edit the drums</a>${e.needs_vocals ? "" : `<a class="btn" href="${edit("vocals")}">Edit the vocals</a>`}
+      ${e.vocals_added ? "" : `<button class="btn danger" id="vocals-undo">Remove the charted drums</button>`}</div>${e.vocals_added || e.needs_vocals || e.revocal ? "" : `<div class="status-msg" id="vocals-msg"></div>`}</div>`;
+  if (e.needs_drums) return `<div class="card"><b>No drums are charted for this song</b>
+    <p style="margin:4px 0 8px">${e.kind === "con" ? "To have them charted, undo its commit and split it again: new songs without drums get them charted from their drum track. Anything done since the commit, such as moved backing vocals or chart edits, is undone too."
+      : "Split the stems again (above) to have them charted from its drum track. You can check and edit them before anything in the song folder changes."}</p>
+    <a class="btn" href="${edit("vocals")}">Edit the vocal chart</a></div>`;
+  return `<div class="card row"><span><b>Chart</b> Fix its drums, vocals or lyrics while listening to the separate tracks.</span>
+    <a class="btn" href="${edit("drums")}">Edit the drums</a><a class="btn" href="${edit("vocals")}">Edit the vocals</a></div>`;
 }
 
 async function waitJob(job, onStep) {
@@ -792,7 +843,7 @@ function wireVocals(s) {
   if (remove) remove.onclick = () => confirm("Remove the generated vocals? The vocals go back into song.ogg.") &&
     run("vocals/remove", { folder: s.folder }, "Removing the generated vocals");
   const undo = $("#vocals-undo");
-  if (undo) undo.onclick = () => confirm("Remove the charted vocals? The song's own chart and song.ini come back.") &&
+  if (undo) undo.onclick = () => confirm("Put the song's own chart and song.ini back? The vocals or drums charted here, and edits to them, are removed.") &&
     run("vocals/undo", { source: s.source }, "Removing the charted vocals", false);
   const inst = $("#instrumental");
   if (inst) inst.onclick = () => setInstrumental(true);
@@ -1193,10 +1244,12 @@ async function renderSetup() {
         For flagged songs, also prepare a “fill from other + gated song” variant to compare</label><br>
       <label class="opt"><input type="checkbox" id="auto-backing" ${st.auto_backing ? "checked" : ""}>
         Check new songs for backing vocals, and split them from the lead when a song likely has them (a one-time 1.7 GB model download)</label><br>
+      <label class="opt"><input type="checkbox" id="auto-drums" ${st.auto_drums ? "checked" : ""}>
+        Chart the drums of new songs that have none charted, from their drum track</label><br>
       <label class="opt"><input type="checkbox" id="retry-failed" ${st.retry_failed ? "checked" : ""}> Retry songs that failed before</label>
       <div class="row" style="margin-top:10px"><label for="charter-name">Your charter name</label>
         <input type="text" id="charter-name" value="${esc(st.charter_name || "")}" placeholder="e.g. your alias" style="max-width:220px; flex:none">
-        <span class="note">Added to a song's <code>charter</code> credit in song.ini when you chart its vocals here or fix it in the chart doctor.</span></div>
+        <span class="note">Added to a song's <code>charter</code> credit in song.ini when you chart its vocals or drums here, or change its chart in the chart editor or chart doctor.</span></div>
       <div class="status-msg" id="charter-msg"></div>
     </div>
     <div class="card">
@@ -1248,6 +1301,7 @@ async function renderSetup() {
   $("#model").onchange = e => save({ model: e.target.value });
   $("#auto-variants").onchange = e => save({ auto_variants: e.target.checked });
   $("#auto-backing").onchange = e => save({ auto_backing: e.target.checked });
+  $("#auto-drums").onchange = e => save({ auto_drums: e.target.checked });
   $("#retry-failed").onchange = e => save({ retry_failed: e.target.checked });
   $("#charter-name").onchange = async e => {
     try { setup.settings = (await api("settings", { charter_name: e.target.value })).settings; msg("#charter-msg", "Saved."); renderCharterPrompt(); }

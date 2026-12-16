@@ -714,7 +714,7 @@ def remix(staged, fill=(), gate_song_db=None, backing=False):
                source=report["source"], kind="split", charted=report["charted"], variant_of=base,
                raw_from=base_folder, song_file=report.get("song_file", "song.ogg"),
                original_file=original.name, chart_dir=chart_dir)
-    for key in ("con", "sng", "resplit", "chart_source", "vocals_chart"):
+    for key in ("con", "sng", "resplit", "chart_source", "chart_origin", "vocals_chart", "drums_chart"):
         if report.get(key):
             new[key] = report[key]
     name = f"{base_folder} [{label}]"
@@ -828,6 +828,7 @@ def main():
                    help="don't prepare a fill+gate variant for flagged songs")
     p.add_argument("--no-backing", action="store_true",
                    help="don't check for backing vocals and split them from the lead")
+    p.add_argument("--no-drums", action="store_true", help="don't chart drums for songs that have none charted")
     p = sub.add_parser("undo", help="undo a commit: remove added stems, restore the original song audio")
     p.add_argument("songs", nargs="+", help="song folder(s)")
     p.add_argument("--staging", default=str(STAGING_DIR))

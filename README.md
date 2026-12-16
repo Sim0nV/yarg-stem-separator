@@ -6,6 +6,13 @@ Splits single-file YARG / Clone Hero songs (`song.ogg`, `.opus`, `.mp3` or `.wav
 (`vocals`, `guitar`, `rhythm` (bass), `drums`, `keys`) with the BS-Roformer-SW model,
 lets you listen and choose, then writes the result into the song folder (undoable).
 
+**New: automatic drum charts, and a chart editor for drums, vocals and lyrics.** Songs with no
+drums charted get a pro drums chart from their separated drum track, on all four difficulties.
+Any song's drums, sung notes and lyric timing can then be fixed on the page while you listen.
+Like the vocal charts, the drums are a starting point: **check them before playing**. See
+[Songs with no drums charted](#songs-with-no-drums-charted) and
+[Chart editor](#chart-editor-drums-vocals-and-lyrics).
+
 **New in v0.5.0: the chart doctor (experimental).** For guitar and bass charts that don't
 feel right in game, such as a riff charted as two frets alternating or Hard copied from
 Expert. It shows the chart against the separated stem and lets you adjust notes. It's for
@@ -16,7 +23,7 @@ See [Chart doctor](#chart-doctor-experimental).
 **Since v0.3.0: vocal charting from lyrics.** Songs whose chart has no vocals can get a
 vocal chart: paste the lyrics, and they're lined up with the separated vocal track and
 turned into notes at the sung pitch. It's a quick starting point, **not as accurate as
-charting by hand**, so check it and fine-tune in a chart editor if needed.
+charting by hand**, so check it and fix it in the [chart editor](#chart-editor-drums-vocals-and-lyrics).
 See [Songs with no vocals charted](#songs-with-no-vocals-charted). This also works for
 `notes.chart` songs (converted to `notes.mid`), including ones already committed.
 
@@ -90,7 +97,7 @@ The launcher detects your hardware and installs the matching version automatical
 |---|---|---|
 | **NVIDIA** graphics card | ~45 seconds | Tested (Windows); Linux untested |
 | **AMD Radeon** on Linux (recent RX 7000 / RX 9000) | GPU speed | Untested — uses PyTorch's official ROCm build |
-| **AMD Radeon** on Windows (recent RX 7000 / RX 9000) | GPU speed | **Experimental, untested** — uses AMD's PyTorch for Windows; needs AMD driver 26.2.2 or newer; no vocal charting |
+| **AMD Radeon** on Windows (recent RX 7000 / RX 9000) | GPU speed | **Experimental, untested** — uses AMD's PyTorch for Windows; needs AMD driver 26.2.2 or newer; no vocal or drum charting |
 | No supported graphics card (CPU only) | ~10–15 minutes | Tested (Windows); Linux checked automatically on every launcher change |
 
 If an AMD card is found but can't be used (older card or driver), the CPU version is
@@ -223,8 +230,12 @@ If it isn't, paste the lyrics and press **Chart vocals**:
 - Paste one sung line per line. Labels like `[Chorus]` are ignored; words in
   (parentheses) are treated as backing vocals and left out; write repeats out in full.
 - The page lists lines worth checking and stretches of singing with no lyrics (backing
-  vocals, "oohs"). It's a solid starting point rather than a hand-made chart: for
-  fine-tuning, commit and open it in a chart editor.
+  vocals, "oohs"). It's a solid starting point rather than a hand-made chart: **Edit notes,
+  lyrics and timing** opens it in the [chart editor](#chart-editor-drums-vocals-and-lyrics),
+  before or after committing.
+- Compared with Harmonix's own vocal charts on 15 songs it wasn't tuned on, 85% of words start
+  within 50 ms of theirs and 94% within 100 ms, and 65% of their notes are matched in both
+  timing and pitch. Shouted and spoken lines do worst: pitch means little there.
 - Commit also replaces `notes.mid` and `song.ini` (vocal difficulty set), keeping the
   originals as `notes.mid.orig` and `song.ini.orig`; undo puts them back.
 - **`notes.chart` songs:** a `.chart` can't hold sung vocals, so the chart is converted
@@ -244,6 +255,51 @@ an earlier version) may have a `vocals.ogg` but no vocal part. They're listed un
 (the originals kept as `.orig`, as above). **Remove the charted vocals** takes them back
 out, and undoing the song's whole commit removes them too. Each library scan checks
 committed songs for this.
+
+### Songs with no drums charted
+
+When a new song's chart has no drums, they're charted from its separated drum track as soon as it
+has been split (turn this off with *Chart the drums of new songs that have none charted* in
+Library & splitting, or `queue --no-drums`). You can also press **Chart the drums** on its review page.
+These songs are listed under *Needs a closer listen*, so *Commit all* leaves them for you to check.
+
+- A small neural network, included in `weights/`, listens for each drum, and every hit is placed on
+  the chart's own beats: 16ths, triplets or 32nds, whichever fits that beat.
+- It follows the usual conventions: hi-hat on yellow, ride on blue, crashes on green, toms high
+  to low on yellow, blue and green (as pro drums, so cymbals and toms are told apart); never more than
+  two hands at once; a kick too fast for one pedal becomes a 2x kick that only Expert+ plays.
+- Hard, Medium and Easy keep the hits that hand-made charts usually keep. Overdrive follows the song's
+  other instruments, and fills come every few bars before a
+  downbeat, at a crash where there is one.
+- **Accuracy:** on 42 songs it wasn't trained or tuned on, it agrees with the human chart on about 83% of
+  hits, exact to the tick: kicks 96%, snares 91%, hi-hat 85%, crashes 71%, ride 58%, but toms only 24–57%.
+  So check the toms first, then the cymbals other than the hi-hat.
+- Committing replaces `notes.mid` and `song.ini` and keeps the originals as `.orig`; undo puts them back.
+  **Remove the generated drums** takes them out again before you commit.
+
+Songs you committed earlier without drums say so on their page: split them again to have the drums charted.
+
+### Chart editor: drums, vocals and lyrics
+
+**🥁 Chart editor** (<http://localhost:8765/editor>) edits the drums and vocals of committed songs, and
+of splits still waiting for review. The notes are drawn over the separated track: how loud and sudden
+it is for drums, the sung pitch for vocals.
+
+- **Listen** at 25–100% speed with the instrument and everything else on separate volumes, loop a
+  range, and tick **Hear the chart** to play the charted notes as clicks or tones over the song.
+- **Drums:** click to add a hit, drag to move it in time or to another drum, right-click to remove it,
+  or press 1–9 while it plays. Each difficulty can be edited, and Hard, Medium and Easy can be
+  made again from Expert. Drag over bars to set overdrive and fills.
+- **Vocals:** drag notes to another pitch or time and their ends to change the length; split and join
+  notes; type a lyric on any note; split, join and add overdrive to phrases.
+- **Lyrics out of sync?** **Time phrase from the singing** lines the selected phrases up with the vocal
+  track again, **Tap in syllables** lets you press T on each one as it plays, and **Line up with the
+  audio** moves the selection, everything after a point, or the whole part by milliseconds.
+- Undo and redo work as usual (Ctrl+Z, Ctrl+Y). **Save** changes only that part in `notes.mid` (inside the
+  `.sng` for packages) and keeps the chart from before your first edit as `notes.mid.preedit`;
+  **Back to the chart before edits** puts it back. Rescan your songs in YARG afterwards.
+
+For guitar and bass, use the [chart doctor](#chart-doctor-experimental).
 
 ### Opening one song folder
 
@@ -324,7 +380,8 @@ your songs folder, and pick a song.
 
 > ⚠️ **Experimental, and for adjustments only.** The chart doctor is for fixing parts of an
 > existing chart: wrong frets, a few extra or missing notes, sustains, HOPOs. It isn't meant
-> for building a chart from scratch; use a full chart editor for that.
+> for building a chart from scratch; use a full chart editor for that. Drums and vocals have their
+> own [chart editor](#chart-editor-drums-vocals-and-lyrics).
 >
 > **Play the song in game first.** It's strongly recommended that you only change a chart
 > after you've actually played it and noticed something worth adjusting. The pitch hints
@@ -354,7 +411,7 @@ your songs folder, and pick a song.
   events and the other instruments are kept, and the first save keeps `notes.mid.orig`. Your
   charter name (set at the bottom of the doctor's song list, or in Library & splitting) is
   added to song.ini's `charter` and `frets` credits, e.g. `charter = TomGuy,yourname`;
-  vocals charted on the review page add it to `charter`. It can also rebuild Hard, Medium and Easy from the fixed Expert, with
+  vocals or drums charted on the review page, or changed in the chart editor, add it to `charter`. It can also rebuild Hard, Medium and Easy from the fixed Expert, with
   fewer notes when they come fast, smaller chords and fewer frets. **Restore the original
   chart** puts `notes.mid.orig` and the song.ini credits back. Rescan your songs in YARG afterwards.
 

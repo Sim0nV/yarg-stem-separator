@@ -254,7 +254,7 @@ def _sng_open_for_change(staging, source, sha1=None):
 # ---------------------------------------------------------------- settings
 
 DEFAULT_SETTINGS = {"roots": [], "model": stemsplit.DEFAULT_MODEL, "auto_variants": True, "auto_backing": True,
-                    "retry_failed": False,
+                    "auto_drums": True, "retry_failed": False,
                     "charter_name": ""}  # added to song.ini's charter credits for charts made or fixed here
 
 
@@ -364,11 +364,12 @@ def suggested_fill(report):
 
 
 def run_queue(roots, staging, model=stemsplit.DEFAULT_MODEL, retry_failed=False, limit=0, auto_variants=True,
-              log=print, progress=None, should_stop=lambda: False, auto_backing=True):
+              log=print, progress=None, should_stop=lambda: False, auto_backing=True, auto_drums=True):
     """Split every pending song under roots. Safe to interrupt; re-running carries on.
 
     auto_variants: for flagged songs, also build a "fill from other + gated song" variant.
     auto_backing: for songs that likely have backing vocals, also build a lead/backing variant.
+    auto_drums: for songs with no drums charted, chart them from the drum stem.
     progress(dict) is called before each song and at the end; should_stop() is checked between songs.
     """
     staging = Path(staging)
@@ -397,7 +398,7 @@ def run_queue(roots, staging, model=stemsplit.DEFAULT_MODEL, retry_failed=False,
         eta = f", ~{stats['eta_min']} min left" if stats["eta_min"] is not None else ""
         log(f"[{i}/{len(todo)}{eta}] {name}")
         try:
-            report = split_one(staging, song_dir, model, auto_variants, log, auto_backing)
+            report = split_one(staging, song_dir, model, auto_variants, log, auto_backing, auto_drums)
         except Exception:  # keep going; the song is marked failed with the reason
             stats["failed"] += 1
             continue
@@ -410,7 +411,8 @@ def run_queue(roots, staging, model=stemsplit.DEFAULT_MODEL, retry_failed=False,
     return stats
 
 
-def split_one(staging, song_dir, model=stemsplit.DEFAULT_MODEL, auto_variants=True, log=print, auto_backing=True):
+def split_one(staging, song_dir, model=stemsplit.DEFAULT_MODEL, auto_variants=True, log=print, auto_backing=True,
+              auto_drums=True):
     """Split one song (folder or CON) and stage it for review. Returns the report.
 
     On failure the song is marked failed with the reason, and the error is raised again."""
@@ -423,13 +425,14 @@ def split_one(staging, song_dir, model=stemsplit.DEFAULT_MODEL, auto_variants=Tr
         with edit_state(staging) as state:
             set_song(state, song_dir, status="failed", error=f"{type(e).__name__}: {e}")
         raise
-    _staged_split(staging, song_dir, folder, report, auto_variants, log, auto_backing)
-    return report
+    return _staged_split(staging, song_dir, folder, report, auto_variants, log, auto_backing, auto_drums)
 
 
-def _staged_split(staging, source, folder, report, auto_variants, log, auto_backing=True, **fields):
+def _staged_split(staging, source, folder, report, auto_variants, log, auto_backing=True, auto_drums=True, **fields):
     """Mark a song split and waiting for review; for flagged songs and songs that likely have backing
-    vocals, also prepare a variant."""
+    vocals, also prepare a variant. Songs with no drums charted get a drum chart first. Returns the report."""
+    if auto_drums:
+        report = chart_new_drums(staging, folder, report, log)
     kept = [e["file"] for e in report["stems"].values() if e.get("kept") and e["file"] != "song"]
     log(f"   {report['seconds']}s, stems: {', '.join(kept) or 'none'}")
     for flag in report["flags"]:
@@ -446,6 +449,70 @@ def _staged_split(staging, source, folder, report, auto_variants, log, auto_back
             log(f"   prepared variant: {'+'.join(stemsplit.FILL_LABEL[s] for s in fill)} from other, song gated")
         except Exception as e:
             log(f"   (could not prepare variant: {e})")
+    return report
+
+
+def chart_new_drums(staging, folder, report, log=print):
+    """Chart the drums of a newly split song that has none charted but has drums to hear. Returns its report."""
+    import drums
+    if not drums.worth_charting(report) or not drums.available()[0]:
+        return report
+    try:
+        new = drums.add_drums(Path(staging) / folder, lambda *a: None, load_settings(staging)["charter_name"])
+        log(f"   no drums were charted: charted {new['drums_chart']['notes']} notes from the drum stem")
+        return new
+    except Exception as e:  # the split is fine without them
+        log(f"   (could not chart the drums: {e})")
+        return report
+
+
+def add_drums(staging, folder, log=print):
+    """Chart the drums of a staged split from its page. A lead/backing variant is built again, edits included."""
+    import drums
+    return _change_parts(staging, folder, log, lambda base: drums.add_drums(
+        base, log, load_settings(staging)["charter_name"]))
+
+
+def add_vocals(staging, folder, lyrics, log=print):
+    """Chart the vocals of a staged split from lyrics, keeping its lead/backing variant like add_drums()."""
+    import vocals
+    with edit_state(staging) as state:  # kept so a re-split can offer them again
+        set_song(state, stemsplit.read_manifest(vocals.base_folder(staging, folder))["source"], lyrics=lyrics, instrumental=False)
+    return _change_parts(staging, folder, log, lambda base: vocals.add_vocals(
+        base, lyrics, log, load_settings(staging)["charter_name"]))
+
+
+def remove_part(staging, folder, part, log=print):
+    """Take a generated part ("vocals" or "drums") out of a staged split again."""
+    import vocals
+    return _change_parts(staging, folder, log, lambda base: vocals.remove_part(base, part))
+
+
+def _change_parts(staging, folder, log, change):
+    """change(base folder) re-assembles a staged split, which drops its variants: build the lead/backing
+    one again with the edits it had. Returns the base folder's name."""
+    import vocals
+    base = vocals.base_folder(staging, folder)
+    source = stemsplit.read_manifest(base)["source"]
+    backing = load_state(staging)["songs"].get(source, {}).get("backing") or {}
+    variant = stemsplit.read_manifest(Path(staging) / backing["variant"]) if backing.get("variant") else None
+    report = change(base)
+    new = None
+    if variant and report["stems"].get("vocals", {}).get("kept"):
+        log("building the lead/backing variant again")
+        try:
+            new = stemsplit.remix(base, backing=True)
+            if variant.get("edits"):
+                save_backing_edits(staging, new, variant["edits"])
+        finally:
+            stemsplit.unload_backing_model()
+    with edit_state(staging) as state:
+        e = state["songs"].get(source)
+        if e:
+            e["flags"] = report["flags"]
+            if e.get("backing"):
+                e["backing"] = {**{k: v for k, v in e["backing"].items() if k != "variant"}, **({"variant": new} if new else {})}
+    return base.name
 
 
 def split_new_backing(staging, folder, report, log=print):
@@ -480,6 +547,7 @@ def cmd_queue(args):
     try:
         run_queue(args.roots, args.staging, args.model, args.retry_failed, args.limit,
                   auto_variants=not args.no_variants, auto_backing=not args.no_backing,
+                  auto_drums=not args.no_drums,
                   log=lambda m: print(m, flush=True))
     except KeyboardInterrupt:
         print("\nStopped. Run the same command again to carry on where it left off.")
@@ -578,7 +646,7 @@ def commit(staging, folder):
         raise ValueError(f"song folder already has files that would be overwritten: {', '.join(clash or stemsplit.existing_stems(song_dir))}")
     chart = _generated_chart(m)
     if chart:
-        _check_chart_source(song_dir, m["vocals_chart"], chart)
+        _check_chart_source(song_dir, _chart_origin(m), chart)
 
     # Copy to temporary names first, so a failure part-way leaves the song folder as it was.
     tmp = []
@@ -594,7 +662,7 @@ def commit(staging, folder):
         for name in tmp:
             (song_dir / (name + TMP_SUFFIX)).unlink(missing_ok=True)
         raise
-    chart_backups = _back_up_chart(song_dir, m["vocals_chart"], chart) if chart else {}
+    chart_backups = _back_up_chart(song_dir, _chart_origin(m), chart) if chart else {}
     for name in tmp:
         os.replace(song_dir / (name + TMP_SUFFIX), song_dir / name)
     record = {"committed": _now(), "variant": _variant_label(m), "model": m.get("model"),
@@ -607,7 +675,7 @@ def commit(staging, folder):
     if finish:
         finish()
     with edit_state(staging) as state:
-        set_song(state, source, status="committed", staged=None, variant=record["variant"],
+        set_song(state, source, status="committed", staged=None, variant=record["variant"], needs_drums=False,
                  files=record["files"], flags=m.get("flags", []))
         _state_backing(state["songs"][str(source)], record, m)
     _remove_staged(staging, source)
@@ -620,13 +688,65 @@ CHART_FILES = ("notes.mid", "song.ini")
 RETIRED_CHART = "notes.chart"
 
 
+# The chart editor (chartedit.py) keeps the chart as it was before the first edit with this suffix.
+EDIT_SUFFIX = ".preedit"
+
+
+def _chart_origin(m):
+    """{"source_file", "source_sha1"}: the song's own chart that a staged generated chart was made from."""
+    return m.get("chart_origin") or m["vocals_chart"]
+
+
+def _chart_parts(m):
+    return [p for p in ("vocals", "drums") if m.get(f"{p}_chart")]
+
+
+def _record_chart(record, chart, backups, kept, parts, song_dir):
+    """Note in a commit record that a generated chart was written; returns the files it added.
+
+    kept: chart files whose original was already kept, by parts charted here before."""
+    added = [n for n, _ in chart if n not in backups and n not in kept and n not in record.get("files", [])]
+    if record.get("vocals"):  # charted here before: same record, now also any new files
+        v = record["vocals"]
+        v.update(added=_now(), files=v["files"] + added, chart_backups={**v["chart_backups"], **backups},
+                 parts=sorted({*v.get("parts", ["vocals"]), *parts}))
+    elif not kept:
+        record["vocals"] = {"added": _now(), "files": added, "chart_backups": backups, "parts": sorted(parts)}
+    # else parts that came with the split's commit: undoing the whole commit restores the original
+    record["files"] = record.get("files", []) + added
+    record["chart_backups"] = {**record.get("chart_backups", {}), **backups}
+    if kept:  # edits made since then are part of the new chart
+        for name in CHART_FILES:
+            if not record.get("vocals", {}).get("edited_before"):
+                (song_dir / (name + EDIT_SUFFIX)).unlink(missing_ok=True)
+    elif record.get("vocals") and (song_dir / ("notes.mid" + EDIT_SUFFIX)).exists():
+        record["vocals"]["edited_before"] = True
+    return added
+
+
+def parts_added(record):
+    """The parts charted here for a committed song after its first commit: e.g. ["drums"]."""
+    v = (record or {}).get("vocals")
+    return v.get("parts", ["vocals"]) if v else []
+
+
+def _undo_edits(song_dir, record, backups):
+    """Undoing a whole commit: put back the chart from before any edits, or drop that copy if it's a
+    later one than the song's own chart (which .orig holds)."""
+    stale = "notes.mid" in backups and not (record.get("vocals") or {}).get("edited_before")
+    for name in CHART_FILES:
+        kept = song_dir / (name + EDIT_SUFFIX)
+        if kept.exists():
+            kept.unlink() if stale else os.replace(kept, song_dir / name)
+
+
 def _check_chart_source(song_dir, vocals_chart, chart, kept=()):
     """Refuse to commit a generated chart if the song's own chart changed or a backup is in the way.
 
     kept: chart files whose .orig backup is already the song's own (vocals charted here before)."""
     source = vocals_chart.get("source_file", "notes.mid")
     if not (song_dir / source).exists() or _sha1(song_dir / source) != vocals_chart["source_sha1"]:
-        raise ValueError(f"{source} has changed since the vocals were charted; add the vocals again")
+        raise ValueError(f"{source} has changed since the new part was charted; chart it again")
     names = [n for n, _ in chart] + ([RETIRED_CHART] if source == RETIRED_CHART else [])
     old = [n + ".orig" for n in names if n not in kept and (song_dir / (n + ".orig")).exists()]
     if old:
@@ -645,12 +765,12 @@ def _back_up_chart(song_dir, vocals_chart, chart):
 
 
 def _generated_chart(m):
-    """[(file name, staged path)] of a chart made on the review page (vocals added), else []."""
-    if not m.get("vocals_chart"):
+    """[(file name, staged path)] of a chart made here (vocals or drums added), else []."""
+    if not _chart_parts(m):
         return []
     files = [(n, Path(m["chart_dir"]) / n) for n in CHART_FILES if (Path(m["chart_dir"]) / n).exists()]
     if not files:
-        raise ValueError("the generated vocal chart is missing; add the vocals again")
+        raise ValueError("the generated chart is missing; chart the vocals or drums again")
     return files
 
 
@@ -757,7 +877,7 @@ def _undo_con(staging, folder, record):
         raise ValueError(f"the backed-up CON is missing: {backup}")
     # the folder came from the CON, so chart backups from adding vocals later go too
     ours = {n for n in record["files"] + [b for b in record.get("chart_backups", {}).values() if b.endswith(".orig")]
-            if Path(n).name == n} | {RECORD_NAME}
+            if Path(n).name == n} | {RECORD_NAME} | {n + EDIT_SUFFIX for n in CHART_FILES}
     if in_place:
         extra = sorted(p.name for p in folder.iterdir() if p.name not in ours)
         if extra:
@@ -779,7 +899,7 @@ def _undo_con(staging, folder, record):
     with edit_state(staging) as state:
         set_song(state, original, status="pending", staged=None, variant=None, files=None, flags=[],
                  folder=None, con_backup=None, needs_vocals=False, vocals_added=False, revocal=False, vocals_checked=None,
-                 backing=None)
+                 needs_drums=False, drums_added=False, backing=None)
     _remove_staged(staging, original)  # a vocal chart staged for the committed song
     return record
 
@@ -818,13 +938,14 @@ def undo(staging, source):
     os.replace(song_dir / backup, song_dir / replaced)
     for name, bak in chart_backups.items():
         os.replace(song_dir / bak, song_dir / name)
+    _undo_edits(song_dir, record, chart_backups)
     record_path.unlink()
     if finish:
         finish()
     with edit_state(staging) as state:
         set_song(state, source, status="pending", staged=None, variant=None, files=None, flags=[],
                  needs_vocals=False, vocals_added=False, revocal=False, vocals_checked=None,
-                 backing=None)
+                 needs_drums=False, drums_added=False, backing=None)
     _remove_staged(staging, source)  # a vocal chart staged for the committed song
     return record
 
@@ -850,7 +971,8 @@ def _resplit_record(song_dir):
     return record
 
 
-def resplit(staging, source, model=stemsplit.DEFAULT_MODEL, auto_variants=True, log=print, auto_backing=True):
+def resplit(staging, source, model=stemsplit.DEFAULT_MODEL, auto_variants=True, log=print, auto_backing=True,
+            auto_drums=True):
     """Split a committed song again from its original audio, staged for review. Returns the report."""
     staging = Path(staging)
     entry = load_state(staging)["songs"].get(str(source), {})
@@ -873,8 +995,7 @@ def resplit(staging, source, model=stemsplit.DEFAULT_MODEL, auto_variants=True, 
         log(f"   FAILED: {e}")
         shutil.rmtree(work.parent, ignore_errors=True)
         raise
-    _staged_split(staging, source, folder, report, auto_variants, log, auto_backing, resplit=True)
-    return report
+    return _staged_split(staging, source, folder, report, auto_variants, log, auto_backing, auto_drums, resplit=True)
 
 
 def _commit_resplit(staging, staged, m):
@@ -895,11 +1016,10 @@ def _commit_resplit(staging, staged, m):
     clash = [n for n in new_files if n not in old and (song_dir / n).exists()]
     if clash:
         raise ValueError(f"song folder already has files that would be overwritten: {', '.join(clash)}")
-    chart = _generated_chart(m)  # vocals charted on the review page of the new split
+    chart = _generated_chart(m)  # vocals or drums charted from the new split
+    kept = set(record.get("chart_backups", {}))
     if chart:
-        if record.get("chart_backups"):
-            raise ValueError("this song's chart was already changed here; remove its charted vocals first")
-        _check_chart_source(song_dir, m["vocals_chart"], chart)
+        _check_chart_source(song_dir, _chart_origin(m), chart, kept)
 
     before = _before_backing(staged, m)
     tmp = []
@@ -917,14 +1037,13 @@ def _commit_resplit(staging, staged, m):
     for name in old:
         if name not in new_files:
             (song_dir / name).unlink(missing_ok=True)
-    backups = _back_up_chart(song_dir, m["vocals_chart"], chart) if chart else {}
+    backups = _back_up_chart(song_dir, _chart_origin(m), [(n, p) for n, p in chart if n not in kept]) if chart else {}
     for name in tmp:
         os.replace(song_dir / (name + TMP_SUFFIX), song_dir / name)
     record["files"] = ([n for n in record.get("files", []) if n not in old]
-                       + [n for n in new_files if n != replaced] + [n for n, _ in chart if n not in backups])
+                       + [n for n in new_files if n != replaced])
     if chart:
-        record["vocals"] = {"added": _now(), "files": [n for n, _ in chart if n not in backups], "chart_backups": backups}
-        record["chart_backups"] = backups
+        _record_chart(record, chart, backups, kept, _chart_parts(m), song_dir)
     moved = record.pop("backing", None)  # its stems are replaced: the files kept from moving backing vocals go
     if moved:
         old_backups = [b for b in moved.get("backups", {}).values() if Path(b).name == b]
@@ -940,7 +1059,8 @@ def _commit_resplit(staging, staged, m):
     with edit_state(staging) as state:
         set_song(state, source, status="committed", staged=None, resplit=None, variant=record["variant"],
                  files=record["files"], flags=m.get("flags", []),
-                 **({"needs_vocals": False, "vocals_added": True, "revocal": True} if chart else {}))
+                 needs_drums=False, vocals_added="vocals" in parts_added(record), drums_added="drums" in parts_added(record),
+                 **({"needs_vocals": False, "revocal": True} if "vocals" in _chart_parts(m) else {}))
         _state_backing(state["songs"][str(source)], record, m)
     _remove_staged(staging, source)
     return record
@@ -996,7 +1116,7 @@ def check_committed_vocals(staging):
     if not _vocals_check.acquire(blocking=False):
         return None
     try:
-        found = {}
+        found, no_drums = {}, {}
 
         def save():
             with edit_state(staging) as state:  # not set_song: "updated" is when the song was committed
@@ -1004,7 +1124,12 @@ def check_committed_vocals(staging):
                     e = state["songs"].get(source)
                     if e and e.get("status") == "committed":
                         e.update(needs_vocals=needs, revocal=again, vocals_checked=key)
+                for source, (needs, key) in no_drums.items():
+                    e = state["songs"].get(source)
+                    if e and e.get("status") == "committed":
+                        e.update(needs_drums=needs, drums_checked=key)
             found.clear()
+            no_drums.clear()
 
         songs = {s: dict(e) for s, e in load_state(staging)["songs"].items() if e.get("status") == "committed"}
         read = 0
@@ -1013,18 +1138,22 @@ def check_committed_vocals(staging):
                 continue
             song_dir = _song_folder(staging, source, e)
             chart = stemsplit.chart_file(song_dir) if song_dir.is_dir() else None
+            charted = None
+            if chart is not None and e.get("drums_checked") != _chart_key(chart):
+                charted = stemsplit.charted_from_mid(song_dir)
+                no_drums[source] = (charted is not None and charted["drums"] is False, _chart_key(chart))
+                read += 1
+                if read % 25 == 0:
+                    save()
             if chart is None or not (song_dir / "vocals.ogg").exists() or _read_record(song_dir) is None:
                 if e.get("needs_vocals") or e.get("vocals_checked"):
                     found[source] = (False, False, None)
                 continue
             key = _chart_key(chart)
             if e.get("vocals_checked") != key:
-                charted = stemsplit.charted_from_mid(song_dir)
+                charted = charted or stemsplit.charted_from_mid(song_dir)
                 found[source] = (charted is not None and charted["vocals"] is False,
                                  charted is not None and charted["vocals"] is True, key)
-                read += 1
-                if read % 25 == 0:
-                    save()
         save()
         return sum(1 for e in load_state(staging)["songs"].values()
                    if e.get("status") == "committed" and e.get("needs_vocals"))
@@ -1091,7 +1220,7 @@ def commit_vocals(staging, folder):
     chart = _generated_chart(m)
     # Charted again: files whose original is already kept as .orig are just replaced.
     kept = set(record.get("chart_backups", {}))
-    _check_chart_source(song_dir, m["vocals_chart"], chart, kept)
+    _check_chart_source(song_dir, _chart_origin(m), chart, kept)
     tmp = []
     try:
         for name, src in chart:
@@ -1101,25 +1230,17 @@ def commit_vocals(staging, folder):
         for name in tmp:
             (song_dir / (name + TMP_SUFFIX)).unlink(missing_ok=True)
         raise
-    backups = _back_up_chart(song_dir, m["vocals_chart"], [(n, p) for n, p in chart if n not in kept])
+    backups = _back_up_chart(song_dir, _chart_origin(m), [(n, p) for n, p in chart if n not in kept])
     for name in tmp:
         os.replace(song_dir / (name + TMP_SUFFIX), song_dir / name)
-    added = [n for n, _ in chart if n not in backups and n not in kept and n not in record.get("files", [])]
-    if record.get("vocals"):  # charted here before: same record, now also any new files
-        v = record["vocals"]
-        v.update(added=_now(), files=v["files"] + added, chart_backups={**v["chart_backups"], **backups})
-    elif not kept:
-        record["vocals"] = {"added": _now(), "files": added, "chart_backups": backups}
-    # else vocals that came with the split's commit: undoing the whole commit restores the original
-    record["files"] = record.get("files", []) + added
-    record["chart_backups"] = {**record.get("chart_backups", {}), **backups}
+    _record_chart(record, chart, backups, kept, ["vocals"], song_dir)
     _write_record(song_dir, record, record_name)
     if finish:
         finish()
     with edit_state(staging) as state:
         e = state["songs"].get(m["source"])
         if e:
-            e.update(needs_vocals=False, vocals_added=bool(record.get("vocals")), revocal=True, files=record["files"])
+            e.update(needs_vocals=False, vocals_added="vocals" in parts_added(record), revocal=True, files=record["files"])
     shutil.rmtree(staged, ignore_errors=True)
     return record
 
@@ -1130,7 +1251,7 @@ def discard_vocals(staging, folder):
 
 
 def undo_vocals(staging, source):
-    """Take back vocals added to a committed song: its own chart and song.ini come back."""
+    """Take back the vocals (and drums) added to a committed song: its own chart and song.ini come back."""
     entry = load_state(staging)["songs"].get(str(source), {})
     finish = None
     if entry.get("kind") == "sng":
@@ -1152,6 +1273,9 @@ def undo_vocals(staging, source):
             (song_dir / name).unlink(missing_ok=True)
     for name, bak in backups.items():
         os.replace(song_dir / bak, song_dir / name)
+    if not added.get("edited_before"):  # edits were made to the chart that just went
+        for name in CHART_FILES:
+            (song_dir / (name + EDIT_SUFFIX)).unlink(missing_ok=True)
     record["files"] = [f for f in record.get("files", []) if f not in added.get("files", [])]
     record["chart_backups"] = {n: b for n, b in record.get("chart_backups", {}).items() if n not in backups}
     if not record["chart_backups"]:
@@ -1168,7 +1292,8 @@ def undo_vocals(staging, source):
     with edit_state(staging) as state:
         e = state["songs"].get(str(source))
         if e:
-            e.update(vocals_added=False, needs_vocals=not has_vocals, revocal=has_vocals, files=record["files"],
+            e.update(vocals_added=False, drums_added=False, needs_vocals=not has_vocals, revocal=has_vocals,
+                     needs_drums=charted is not None and charted["drums"] is False, files=record["files"],
                      vocals_checked=None)
 
 
@@ -1763,7 +1888,8 @@ def _inspect_folder(staging, path):
     if entry is None and record and not record.get("con"):  # committed here, but the state was lost
         with edit_state(staging) as state:
             entry = set_song(state, source, status="committed", variant=record.get("variant"),
-                             files=record.get("files", []), vocals_added=bool(record.get("vocals")), **tag)
+                             files=record.get("files", []), vocals_added="vocals" in parts_added(record),
+                             drums_added="drums" in parts_added(record), **tag)
     status = (entry or {}).get("status")
     official = stemsplit.official_chart(song_dir) if audio and not stems else None
     if official and status not in ("split", "committed"):
@@ -1850,7 +1976,8 @@ def _inspect_folder(staging, path):
             + in_sng}
 
 
-def split_folder(staging, path, model=stemsplit.DEFAULT_MODEL, auto_variants=True, log=print, auto_backing=True):
+def split_folder(staging, path, model=stemsplit.DEFAULT_MODEL, auto_variants=True, log=print, auto_backing=True,
+                 auto_drums=True):
     """Split one song folder or .sng now (opened on its own, it needn't be under a library folder)."""
     info = inspect_folder(staging, path)
     if info["action"] != "split":
@@ -1859,7 +1986,7 @@ def split_folder(staging, path, model=stemsplit.DEFAULT_MODEL, auto_variants=Tru
     tag = {"kind": "sng", "name": song_dir.stem} if is_sng(song_dir) else {}
     with edit_state(staging) as state:
         set_song(state, song_dir, status="pending", error=None, **tag)
-    split_one(staging, song_dir, model, auto_variants, log, auto_backing)
+    split_one(staging, song_dir, model, auto_variants, log, auto_backing, auto_drums)
     return info["source"]
 
 
