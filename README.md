@@ -295,6 +295,9 @@ it is for drums, the sung pitch for vocals.
 - **Lyrics out of sync?** **Time phrase from the singing** lines the selected phrases up with the vocal
   track again, **Tap in syllables** lets you press T on each one as it plays, and **Line up with the
   audio** moves the selection, everything after a point, or the whole part by milliseconds.
+- **Worth checking** lists, and marks in orange, the phrases whose words were hard to hear where they're
+  charted, and singing with no notes. Songs charted here from lyrics are checked when you first open them; for
+  others press **Find areas to check**. **N** goes to the next one, ready to loop; tick each off once it's right.
 - Undo and redo work as usual (Ctrl+Z, Ctrl+Y). **Save** changes only that part in `notes.mid` (inside the
   `.sng` for packages) and keeps the chart from before your first edit as `notes.mid.preedit`;
   **Back to the chart before edits** puts it back. Rescan your songs in YARG afterwards.

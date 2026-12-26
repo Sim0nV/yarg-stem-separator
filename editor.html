@@ -47,6 +47,11 @@
   .phrases { max-height: 240px; overflow-y: auto; }
   .phrases div { display: flex; gap: 8px; padding: 3px 6px; border-radius: 5px; cursor: pointer; } .phrases div:hover { background: var(--lane2); }
   .phrases div.now { background: var(--phrase); } .phrases time { color: var(--muted); font-variant-numeric: tabular-nums; min-width: 46px; }
+  .check { max-height: 190px; overflow-y: auto; margin-top: 8px; }
+  .check > div { display: flex; gap: 8px; align-items: center; padding: 3px 6px; border-radius: 5px; } .check > div:hover { background: var(--lane2); }
+  .check > div.on { background: var(--phrase); } .check > div.done button { opacity: .5; text-decoration: line-through; }
+  .check button { flex: 1; display: flex; gap: 8px; min-width: 0; text-align: left; border: 0; padding: 0; background: none; color: inherit; font: inherit; cursor: pointer; }
+  .check time { color: var(--muted); font-variant-numeric: tabular-nums; min-width: 46px; } .check b { color: var(--warn); font-weight: 600; white-space: nowrap; }
   .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; } @media (max-width: 1100px) { .cols { grid-template-columns: 1fr; } }
   label.opt { display: inline-flex; gap: 5px; align-items: center; }
   kbd { font: 11px/1.4 ui-monospace, Consolas, monospace; border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; background: var(--bg); }
@@ -189,7 +194,7 @@ function setPart(part, first) {
   S.view = { t0: Math.max(0, secOf(n0 || 0) - 1), span: part === "drums" ? 8 : 10 };
   if (part === "vocals") { const ps = S.m.notes.map(n => n.p); S.lo = Math.min(...ps) - 4; S.hi = Math.max(...ps) + 4; }
   history.replaceState(null, "", `?song=${encodeURIComponent(S.target)}&part=${part}`);
-  renderPage(); loadAnalysis(S, part);
+  renderPage(); loadAnalysis(S, part); if (part === "vocals") loadCheck(S);
 }
 async function loadAnalysis(s, part) {
   try {
@@ -198,6 +203,55 @@ async function loadAnalysis(s, part) {
     const an = await getJSON(`/api/editor/analysis?target=${encodeURIComponent(s.target)}&part=${part}`);
     if (S === s && s.part === part) { s.an = an; note("#an-msg", ""); draw(); }
   } catch (e) { if (S === s) note("#an-msg", e.message, true); }
+}
+
+// ------------------------------------------------------------------ areas to check
+// Phrases whose words were hard to hear, and singing with no notes (chartedit.find_check). Songs charted here
+// from lyrics are checked when first opened; others when asked.
+const WHY = { unsure: "Unsure of the timing or words", uncharted: "Singing with no notes" };
+async function loadCheck(s, again) {
+  if (again && s.dirty) return throwNote("Save your changes first: this checks the saved chart.");
+  if (s.checking) return;
+  s.checking = true; if (S === s) drawCheck();
+  s.checkErr = "";
+  try {
+    const r = await post("editor/check", { target: s.target, again: !!again, saved_only: !again && !s.charted_here });
+    s.areas = r.job ? JSON.parse((await waitJob(r.job)).folder) : r.areas; s.area = null;
+  } catch (e) { s.checkErr = e.message; }
+  s.checking = false;
+  if (S === s && s.part === "vocals") { drawCheck(); draw(); }
+}
+function drawCheck() {
+  const el = $("#check"); if (!el) return; const l = S.areas, left = l ? l.filter(x => !x.done).length : 0;
+  el.innerHTML = `<div class="row"><h3 style="margin:0">Worth checking${l?.length ? ` (${left} of ${l.length} left)` : ""}</h3>
+      ${l?.length ? `<button class="btn small" id="ck-prev">Previous</button><button class="btn small" id="ck-next">Next <kbd>N</kbd></button>` : ""}
+      <button class="btn small" id="ck-run" ${S.checking ? "disabled" : ""}>${l ? "Check again" : "Find areas to check"}</button>
+      <span class="hint ${S.checkErr ? "err" : ""}">${S.checking ? "Listening to the vocals… (about half a minute with a GPU)" : S.checkErr ? esc(S.checkErr)
+        : !l ? "Finds phrases whose words are hard to hear where they're charted, and singing with no notes." : l.length ? "Click one to select it; tick it once it's right. Checking again starts a new list from the saved chart." : "Nothing stood out."}</span></div>
+    ${l?.length ? `<div class="check">${l.map((x, i) => `<div data-i="${i}" class="${x.done ? "done" : ""} ${i === S.area ? "on" : ""}"><input type="checkbox" ${x.done ? "checked" : ""} aria-label="Checked">
+      <button><time>${fmt(x.a)}</time><b>${WHY[x.kind]}</b><span>${x.text ? esc(x.text) : `until ${fmt(x.b)}`}</span></button></div>`).join("")}</div>` : ""}`;
+  $("#ck-run").onclick = () => loadCheck(S, true);
+  if (!l?.length) return;
+  $("#ck-prev").onclick = () => stepArea(-1); $("#ck-next").onclick = () => stepArea(1);
+  el.querySelectorAll("[data-i]").forEach(d => {
+    $("button", d).onclick = () => goArea(+d.dataset.i);
+    $("input", d).onchange = async e => {
+      const s = S, x = l[+d.dataset.i]; x.done = e.target.checked;
+      const top = $(".check").scrollTop; drawCheck(); $(".check").scrollTop = top; draw();
+      try { await post("editor/checked", { target: s.target, index: +d.dataset.i, done: x.done }); } catch (err) { note("#msg", err.message, true); }
+    };
+  });
+}
+function goArea(i) {
+  const x = S.areas[i]; S.area = i; endTap();
+  S.range = { a: Math.max(0, Math.round(tickOf(x.a - .3))), b: Math.round(tickOf(x.b + .3)) };  // so "Loop the chosen range" plays it
+  S.sel = new Set(x.kind === "unsure" ? S.m.notes.filter(n => secOf(n.a) < x.b && secOf(n.b) > x.a) : []);
+  S.view.span = Math.max(S.view.span, Math.min(60, x.b - x.a + 2)); S.view.t0 = Math.max(0, x.a - 1);
+  seek(x.a - .3); refresh(); drawCheck(); $(".check .on")?.scrollIntoView({ block: "nearest" });
+}
+function stepArea(d) {  // the next one not ticked off, from the one chosen last (else from the playhead)
+  const l = S.areas || [], from = S.area ?? (d > 0 ? l.findIndex(x => x.a >= now()) - 1 : l.length);
+  for (let k = 1; k <= l.length; k++) { const i = (((from + d * k) % l.length) + l.length) % l.length; if (!l[i].done) return goArea(i); }
 }
 const note = (id, text, err, ok) => { const m = $(id); if (m) { m.textContent = text; m.className = `hint${err ? " err" : ok ? " ok" : ""}`; } };
 
@@ -513,6 +567,7 @@ function renderPage() {
     <canvas id="mini" aria-label="Whole song"></canvas>
     <div class="stage"><canvas id="roll" tabindex="0" aria-label="Notes"></canvas><input type="text" id="lyric" aria-label="Lyric"></div>
     <div class="hint" id="an-msg">${drum ? "Reading the drum track…" : "Tracking the singing's pitch… (about 10 seconds with a GPU, once per song)"}</div>
+    ${drum ? "" : `<div class="card" id="check"></div>`}
     <div class="cols">
       <div class="card"><h3>${drum ? "Selection" : "Selected notes and phrases"}</h3>
         <div class="row">${drum ? `
@@ -548,7 +603,7 @@ function renderPage() {
   on("#t-od", () => spanTool("od")); on("#t-fill", () => spanTool("fills")); on("#t-low", lower);
   on("#t-split", splitNote); on("#t-join", joinNotes); on("#t-phrase", startPhrase); on("#t-pjoin", joinPhrase); on("#t-pod", phraseOverdrive); on("#t-retime", retime); on("#t-tap", tap);
   on("#sh-e", () => shift(-Math.abs(+$("#sh-ms").value || 0), $("#sh-what").value)); on("#sh-l", () => shift(Math.abs(+$("#sh-ms").value || 0), $("#sh-what").value));
-  wireCanvas(); refresh();
+  wireCanvas(); drawCheck(); refresh();
 }
 function refresh() {
   if (!S || !$("#roll")) return;
@@ -586,7 +641,7 @@ function size(c, h) {
   if (c.width !== Math.round(w * dpr) || c.height !== Math.round(h * dpr)) { c.width = w * dpr; c.height = h * dpr; c.style.height = h + "px"; }
   const g = c.getContext("2d"); g.setTransform(dpr, 0, 0, dpr, 0, 0); return [g, w];
 }
-let C = null; const colors = () => C = Object.fromEntries(["lane", "lane2", "beat", "bar", "grid", "wave", "pitch", "note", "note-text", "phrase", "od", "sel", "text", "muted", "accent", "danger", "panel"].map(k => [k, css("--" + k)]));
+let C = null; const colors = () => C = Object.fromEntries(["lane", "lane2", "beat", "bar", "grid", "wave", "pitch", "note", "note-text", "phrase", "od", "sel", "text", "muted", "accent", "danger", "panel", "warn"].map(k => [k, css("--" + k)]));
 matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => { colors(); draw(); });
 function draw() {
   const c = $("#roll"); if (!c || !S) return; if (!C) colors(); if (!drag) fitRows();
@@ -604,6 +659,10 @@ function draw() {
     if (S.grid && px > 5) { g.fillStyle = C.grid; for (let t = b.tick; t < b.tick + b.len - 1; t += st) g.fillRect(Math.round(t2x(secOf(t))), T, 1, bottom - T + WAVE); }
     g.fillStyle = C.beat; for (let t = b.tick; t < b.tick + b.len - 1; t += b.beat) g.fillRect(Math.round(t2x(secOf(t))), RULER - 5, 1, H);
     const x = Math.round(t2x(secOf(b.tick))); g.fillStyle = C.bar; g.fillRect(x, 0, 1, H); g.fillStyle = C.muted; g.fillText(S.bars.indexOf(b) + 1, x + 4, 9);
+  }
+  if (!drum) for (const x of S.areas || []) {
+    if (x.done || x.b < v.t0 || x.a > v.t0 + v.span) continue; const a = Math.max(LEFT, t2x(x.a)), b = t2x(x.b);
+    g.fillStyle = C.warn; g.globalAlpha = .16; g.fillRect(a, T, b - a, H - T); g.globalAlpha = 1; g.fillRect(a, bottom - 2, b - a, 2);
   }
   if (S.range) { const a = t2x(secOf(S.range.a)), b = t2x(secOf(S.range.b)); g.fillStyle = C.accent; g.globalAlpha = .13; g.fillRect(a, RULER, b - a, H); g.globalAlpha = 1; }
   drawAnalysis(g, bottom);
@@ -651,6 +710,7 @@ function drawMini() {
   const c = $("#mini"); if (!c) return; const [g, w] = size(c, 34); g.fillStyle = C.lane; g.fillRect(0, 0, w, 34);
   const n = new Array(Math.ceil(w / 3)).fill(0); for (const x of list()) n[Math.min(n.length - 1, Math.floor(secOf(startOf(x)) / S.dur * n.length))]++;
   const m = Math.max(...n, 1); g.fillStyle = C.note; n.forEach((v, i) => { const h = v / m * 28; g.fillRect(i * 3, 34 - h, 2, h); });
+  if (S.part === "vocals") { g.fillStyle = C.warn; for (const x of S.areas || []) if (!x.done) g.fillRect(x.a / S.dur * w, 2, Math.max(3, (x.b - x.a) / S.dur * w), 5); }
   g.strokeStyle = C.accent; g.lineWidth = 2; g.strokeRect(S.view.t0 / S.dur * w, 1, Math.max(6, S.view.span / S.dur * w), 32); g.fillStyle = C.danger; g.fillRect(now() / S.dur * w, 0, 2, 34);
 }
 function zoom(f, at) { const v = S.view; at = at ?? clamp(now(), v.t0, v.t0 + v.span); const span = clamp(v.span * f, 1, 60); v.t0 = Math.max(0, at - (at - v.t0) * span / v.span); v.span = span; draw(); }
@@ -759,7 +819,7 @@ document.addEventListener("keydown", e => {
   });
   if (k === "Home") return go(() => { seek(0); S.view.t0 = 0; draw(); });
   if (S.part === "drums" && /^[1-9]$/.test(k) && !e.repeat) return go(() => { const l = LANES.find(l => l.key === k); if (l.k === 8 && S.diff !== 3) return; edit(() => { const n = { t: snap(tickOf(now())), k: l.k, fresh: true }; S.m.d[S.diff].push(n); return [n]; }); });
-  if (S.part === "vocals") { const f = { s: splitNote, j: joinNotes, p: startPhrase, t: () => !e.repeat && tap(), Enter: () => { const n = picked()[0]; n && lyricBox(n); } }[k.length === 1 ? k.toLowerCase() : k]; if (f) go(f); }
+  if (S.part === "vocals") { const f = { s: splitNote, j: joinNotes, p: startPhrase, n: () => stepArea(1), t: () => !e.repeat && tap(), Enter: () => { const n = picked()[0]; n && lyricBox(n); } }[k.length === 1 ? k.toLowerCase() : k]; if (f) go(f); }
 });
 
 loadSongs();
