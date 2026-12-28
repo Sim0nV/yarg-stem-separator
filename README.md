@@ -191,8 +191,19 @@ it says what can be done:
   `notes.mid` and `song.ini`, keeping the originals as `.orig`, and records that in
   `stemsplit-vocals.json`, so **Remove the charted vocals** puts the folder back as it was.
   These songs are listed under "Opened folders: vocals to chart".
-- **Already split and charted** (or split and committed here): it says so, or takes you to
-  the song's page.
+- **Already split and charted**: you can do either part again.
+  - **Split the stems again** (songs split and committed here) splits the original audio
+    (`song.ogg.orig`) again and puts it under "Ready to review". Committing the new split
+    swaps the stems the folder has for the new ones, and the original stays kept, so
+    **Undo commit** still gives back the original song. **Keep the stems it has** leaves
+    the folder as it is.
+  - **Chart the vocals again…** (a song with a vocals track whose chart has vocals, charted
+    here or by hand) charts them from that track again, for you to check before committing.
+    Committing replaces the vocal part; the song's own chart stays kept as `.orig`, so
+    **Remove the charted vocals** still puts it back.
+
+  Songs that came with their own stems can only have their vocals charted again: there's no
+  split of this program's to redo. Both buttons are also on the song's page.
 
 The lyrics box starts with the chart's own lyrics when it has some: lyric events in a
 `notes.chart`, or in a `notes.mid` whose vocal track has the words but no notes.
