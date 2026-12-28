@@ -428,9 +428,9 @@ function splitNote() {
   const ns = picked(); if (ns.length !== 1) return throwNote("Select one note to split.");
   const n = ns[0]; let t = snap(tickOf(S.pos)); if (t <= n.a || t >= n.b) t = Math.round((n.a + n.b) / 2);
   edit(() => {
-    const word = n.x.replace(/-$/, ""), m = word.match(/^(.*?[aeiouy]+[^aeiouy]*?)([^aeiouy]*[aeiouy].*)$/i);
+    const mark = (n.x.match(/[#^]/) || [""])[0], x = n.x.replace(/[#^]/g, ""), word = x.replace(/-$/, ""), m = word.match(/^(.*?[aeiouy]+[^aeiouy]*?)([^aeiouy]*[aeiouy].*)$/i);
     const two = { a: t, b: n.b, p: n.p, x: "+", ph: n.ph };
-    if (m && !/^[+]/.test(n.x)) { two.x = m[2] + (n.x.endsWith("-") ? "-" : ""); n.x = m[1] + "-"; }
+    if (m && !/^[+]/.test(n.x)) { two.x = m[2] + (x.endsWith("-") ? "-" : "") + mark; n.x = m[1] + "-" + mark; }
     n.b = t; S.m.notes.push(two); return [n, two];
   });
 }
@@ -440,7 +440,8 @@ function joinNotes() {
   if (run.length < 2) return;
   edit(() => {
     const n = run[0]; n.b = run[run.length - 1].b;
-    n.x = run.map((r, k) => r.x.startsWith("+") ? "" : k < run.length - 1 ? r.x.replace(/-$/, "") : r.x).join("") || "+";
+    const mark = (n.x.match(/[#^]/) || [""])[0], bare = run.map(r => r.x.replace(/[#^]/g, ""));
+    n.x = bare.map((x, k) => x.startsWith("+") ? "" : k < run.length - 1 ? x.replace(/-$/, "") : x).join("") + mark || "+";
     const gone = new Set(run.slice(1)); S.m.notes = all.filter(r => !gone.has(r)); return [n];
   });
 }
@@ -456,6 +457,23 @@ function joinPhrase() {
   edit(() => { S.m.notes.filter(n => n.ph === q.id).forEach(n => n.ph = ns[0].ph); return picked(); });
 }
 function phraseOverdrive() { const ids = new Set(picked().map(n => n.ph)); if (!ids.size) return; edit(() => { const ps = S.m.phrases.filter(p => ids.has(p.id)), on = !ps.every(p => p.od); ps.forEach(p => p.od = on); return picked(); }); }
+// Spoken notes ("#" after the lyric) are scored without pitch, so a syllable's slides become part of it.
+function spoken() {
+  const all = S.m.notes, slide = n => n.x.startsWith("+"), own = new Set();
+  for (const n of picked()) { let i = all.indexOf(n); while (i > 0 && slide(all[i])) i--; if (!slide(all[i])) own.add(all[i]); }
+  if (!own.size) return throwNote("Select the notes to mark as spoken.");
+  const on = ![...own].every(n => /[#^]/.test(n.x));
+  edit(() => {
+    const gone = new Set();
+    for (const n of own) {
+      if (!on) { n.x = n.x.replace(/[#^]/g, ""); continue; }
+      if (!/[#^]/.test(n.x)) n.x += "#";
+      for (let i = all.indexOf(n) + 1; i < all.length && slide(all[i]) && all[i].ph === n.ph; i++) { n.b = all[i].b; gone.add(all[i]); }
+    }
+    S.m.notes = all.filter(n => !gone.has(n)); return [...own];
+  });
+  note("#msg", `${own.size} syllable${own.size > 1 ? "s" : ""} marked as ${on ? "spoken: any pitch counts" : "sung"}.`);
+}
 function setLyric(n, text) {
   text = text.trim(); const ns = S.m.notes, i = ns.indexOf(n);
   edit(() => {
@@ -574,6 +592,7 @@ function renderPage() {
           <button class="btn small" id="t-od">Overdrive in range</button><button class="btn small" id="t-fill">Fill in range</button>
           <button class="btn small" id="t-low">Make Hard, Medium and Easy from Expert</button>`
         : `<button class="btn small" id="t-split">Split note <kbd>S</kbd></button><button class="btn small" id="t-join">Join notes <kbd>J</kbd></button>
+          <button class="btn small" id="t-spoken" title="No pitch needed, for rap, talking and shouting; press again for sung">Spoken <kbd>U</kbd></button>
           <button class="btn small" id="t-phrase">Start a phrase here <kbd>P</kbd></button><button class="btn small" id="t-pjoin">Join to next phrase</button>
           <button class="btn small" id="t-pod">Overdrive phrase</button><button class="btn small" id="t-retime">Time phrase from the singing</button>
           <button class="btn small" id="t-tap">Tap in syllables <kbd>T</kbd></button>`}</div>
@@ -587,7 +606,7 @@ function renderPage() {
         <p><kbd>Space</kbd> play or pause</p><p>Click the ruler or the strip above to move the playhead</p>
         <p>${drum ? "Click an empty spot to add a hit" : "Double-click an empty spot to add a note"}</p><p>Drag over empty space to select; <kbd>Shift</kbd>-click adds</p>
         <p>Drag notes to move them${drum ? " in time or to another lane" : ", or their ends to change the length"}</p><p>Right-click or <kbd>Del</kbd> removes</p>
-        ${drum ? `<p><kbd>1</kbd>–<kbd>9</kbd> add a hit at the playhead, also while playing</p>` : `<p>Double-click a note or press <kbd>Enter</kbd> to change its lyric; <kbd>Tab</kbd> goes to the next</p><p>Lyrics: <b>-</b> at the end joins to the next syllable, <b>+</b> slides the word to a new pitch, <b>#</b> at the end is speech</p>`}
+        ${drum ? `<p><kbd>1</kbd>–<kbd>9</kbd> add a hit at the playhead, also while playing</p>` : `<p>Double-click a note or press <kbd>Enter</kbd> to change its lyric; <kbd>Tab</kbd> goes to the next</p><p>Lyrics: <b>-</b> at the end joins to the next syllable, <b>+</b> slides the word to a new pitch, <b>#</b> at the end is speech</p><p><kbd>U</kbd> marks the selected notes as spoken (no pitch), or sung again</p>`}
         <p><kbd>←</kbd> <kbd>→</kbd> move by one snap step (<kbd>Alt</kbd>: 5 ms)</p><p><kbd>↑</kbd> <kbd>↓</kbd> ${drum ? "change lane" : "change pitch"}</p>
         <p><kbd>Ctrl</kbd>+<kbd>C</kbd> <kbd>V</kbd> copy, paste at the playhead's bar</p><p><kbd>Ctrl</kbd>+<kbd>Z</kbd> <kbd>Y</kbd> undo, redo · <kbd>Ctrl</kbd>+<kbd>S</kbd> save</p>
         <p>Wheel scrolls in time, <kbd>Ctrl</kbd>+wheel zooms</p></div></div>
@@ -601,7 +620,7 @@ function renderPage() {
   on("#diff", e => { S.diff = +e.target.value; S.sel = new Set(); e.target.blur(); refresh(); }, "onchange"); on("#grid", e => { S.grid = +e.target.value; e.target.blur(); draw(); }, "onchange");
   on("#zin", () => zoom(.7)); on("#zout", () => zoom(1.4));
   on("#t-od", () => spanTool("od")); on("#t-fill", () => spanTool("fills")); on("#t-low", lower);
-  on("#t-split", splitNote); on("#t-join", joinNotes); on("#t-phrase", startPhrase); on("#t-pjoin", joinPhrase); on("#t-pod", phraseOverdrive); on("#t-retime", retime); on("#t-tap", tap);
+  on("#t-split", splitNote); on("#t-join", joinNotes); on("#t-spoken", spoken); on("#t-phrase", startPhrase); on("#t-pjoin", joinPhrase); on("#t-pod", phraseOverdrive); on("#t-retime", retime); on("#t-tap", tap);
   on("#sh-e", () => shift(-Math.abs(+$("#sh-ms").value || 0), $("#sh-what").value)); on("#sh-l", () => shift(Math.abs(+$("#sh-ms").value || 0), $("#sh-what").value));
   wireCanvas(); drawCheck(); refresh();
 }
@@ -819,7 +838,7 @@ document.addEventListener("keydown", e => {
   });
   if (k === "Home") return go(() => { seek(0); S.view.t0 = 0; draw(); });
   if (S.part === "drums" && /^[1-9]$/.test(k) && !e.repeat) return go(() => { const l = LANES.find(l => l.key === k); if (l.k === 8 && S.diff !== 3) return; edit(() => { const n = { t: snap(tickOf(now())), k: l.k, fresh: true }; S.m.d[S.diff].push(n); return [n]; }); });
-  if (S.part === "vocals") { const f = { s: splitNote, j: joinNotes, p: startPhrase, n: () => stepArea(1), t: () => !e.repeat && tap(), Enter: () => { const n = picked()[0]; n && lyricBox(n); } }[k.length === 1 ? k.toLowerCase() : k]; if (f) go(f); }
+  if (S.part === "vocals") { const f = { s: splitNote, j: joinNotes, u: spoken, p: startPhrase, n: () => stepArea(1), t: () => !e.repeat && tap(), Enter: () => { const n = picked()[0]; n && lyricBox(n); } }[k.length === 1 ? k.toLowerCase() : k]; if (f) go(f); }
 });
 
 loadSongs();
