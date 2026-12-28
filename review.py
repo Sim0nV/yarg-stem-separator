@@ -342,6 +342,11 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                         truth=[], raw=sorted(p.stem for p in (self.staging / raw_folder / "raw").glob("*.ogg")))
             songs.append(data)
         for folder, data in library.staged_folders(self.staging, kinds=("vocals", "backing")).items():
+            if data["kind"] == "backing":
+                try:  # edits are previewed against song.ogg without the backing vocals
+                    data["has_before"] = library.ensure_backing_before(self.staging, folder)
+                except (OSError, ValueError):
+                    data["has_before"] = False
             data.update(folder=folder, raw_folder=folder, truth=[],
                         raw=sorted(p.stem for p in (self.staging / folder / "raw").glob("*.ogg")),
                         files=sorted(p.stem for p in (self.staging / folder).glob("*.ogg") if p.stem != "original"))
@@ -473,15 +478,23 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             if action == "queue/start":
                 QUEUE.start(self.staging, library.load_settings(self.staging))
                 return self.send_json({"ok": True})
-            if action in ("backing/scan", "backing/prepare"):
+            if action in ("backing/scan", "backing/prepare", "backing/prepare-again"):
                 if library._backing_scan.locked():
                     raise ValueError("a backing-vocals job is already running")
-                work = library.scan_backing if action == "backing/scan" else library.prepare_backing
+                work = {"backing/scan": library.scan_backing, "backing/prepare": library.prepare_backing,
+                        "backing/prepare-again": lambda st: library.prepare_backing(st, again=True)}[action]
                 backing_job_in_background(work, self.staging)
                 return self.send_json({"ok": True})
             if action == "backing/commit":
                 return self.send_json({"ok": True, "record": library.commit_backing(
                     self.staging, self.staged_folder(body.get("folder")))})
+            if action == "backing/prepare-one":
+                source = self.known_source(body.get("source"))
+                return self.send_json({"job": start_job(lambda job: library.prepare_one_backing(
+                    self.staging, source, log=lambda step: job.update(step=step)))})
+            if action == "backing/edits":
+                return self.send_json({"ok": True, "edits": library.save_backing_edits(
+                    self.staging, self.staged_folder(body.get("folder")), body.get("edits") or [])})
             if action == "backing/discard":
                 library.discard_backing(self.staging, self.staged_folder(body.get("folder")))
                 return self.send_json({"ok": True})

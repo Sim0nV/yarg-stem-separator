@@ -110,6 +110,8 @@ const FILL_LABEL = { guitar: "Guitar", piano: "Keys", bass: "Bass", vocals: "Voc
 let ctx, lib = { songs: [], state: {} }, cur = null, curKey = null, reviewOrder = [], vocalsCheckTimer = null, backingTimer = null;
 let buffers = {}, sources = [], gains = {}, duration = 0, startedAt = 0, offset = 0, playing = false;
 let mode = "split", mute = {}, solo = {}, vol = {}, missHeld = false;
+// Editing a staged backing-vocals split: lead/backing are routed live to the Vocals or Song track.
+let routing = null, editSel = null, editSaveTimer = null;
 
 const $ = (s, el = document) => el.querySelector(s);
 const fmt = t => `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, "0")}`;
@@ -183,7 +185,8 @@ function renderNav() {
       : draftFor(e.source) ? "♪ vocals charted, waiting for you to commit"
       : e.revocal ? "♪ chart has vocals, can chart again" : `<span class="warn">♪ has vocals.ogg, no vocal part</span>`)) +
     section("Backing vocals to review", backingStaged.length, backingStaged.map(b => navButton(`folder:${b.folder}`, b.song,
-      (b.flags || []).length ? `<span class="warn">⚠ lead may be missing in places</span>` : `backing vocals ${b.backing_db} dB vs the vocal track`)).join("")) +
+      (b.again ? "↺ committed before · " : "") + ((b.edits || []).length ? `✎ ${b.edits.length} edit${b.edits.length === 1 ? "" : "s"}`
+      : (b.flags || []).length ? `<span class="warn">⚠ lead may be missing in places</span>` : `backing vocals ${b.backing_db} dB vs the vocal track`))).join("")) +
     section("Failed", failed.length, simple(failed, e => `<span class="warn">${esc(e.error || "")}</span>`)) +
     section("Committed", committed.length, simple(committed, e => esc(e.variant || "") + backingNote(e)), false) +
     section("Skipped", skipped.length, simple(skipped, () => ""), false) +
@@ -316,25 +319,35 @@ function backingNote(e) {
 function backingCard(e, source) {
   if (e.kind === "sng") return "";
   const b = e.backing || {};
+  const prepared = lib.songs.find(x => x.kind === "backing" && x.source === source);
   if (b.moved) {
     return `<div class="card"><b>Backing vocals moved into song.ogg</b>
       <p style="margin:4px 0 8px">On ${esc(b.moved.replace("T", " "))}: vocals.ogg now holds the lead singer only, and the backing vocals
         (about ${esc(String(-b.moved_db))} dB below the whole vocal track) play from song.ogg, so you still hear them when you miss.
-        The two files as they were are kept as <code>vocals.ogg.prebacking</code> and <code>song.ogg.prebacking</code>.</p>
-      <button class="btn" id="backing-undo">Put the backing vocals back in vocals.ogg</button><div class="status-msg" id="backing-msg"></div></div>`;
+        The two files as they were are kept as <code>vocals.ogg.prebacking</code> and <code>song.ogg.prebacking</code>.
+        ${b.edited ? `Committed with ${b.edited} edit${b.edited === 1 ? "" : "s"}.` : ""}</p>
+      ${prepared ? `<p style="margin:4px 0 8px">It's prepared to edit again.</p>
+        <button class="btn primary" data-backing-review="${esc(prepared.folder)}">Listen and edit</button>`
+      : `<button class="btn" id="backing-prepare-one">Edit again</button>`}
+      <button class="btn" id="backing-undo">Put the backing vocals back in vocals.ogg</button>
+      ${prepared ? "" : `<p class="note">Edit again splits the kept originals again (about 30 seconds) for the review screen, so you can change which
+        parts are lead or backing. ${b.edited && !b.edits_kept ? "Edits made before “Edit again” existed weren't saved, so it starts from the model's split. "
+        : b.edited ? "It starts with the edits you committed. " : ""}The song folder doesn't change until you commit there.</p>`}
+      <div class="status-msg" id="backing-msg"></div></div>`;
   }
   const found = b.verdict === "likely"
     ? `<p class="warn" style="margin:4px 0 8px">vocals.ogg probably has backing vocals: in the loudest sung parts they're about
          ${esc(String(-b.backing_db))} dB below the whole vocal track${b.backing_share ? `, and close to the lead in ${Math.round(b.backing_share * 100)}% of those seconds` : ""}.</p>`
     : b.verdict ? `<p class="note" style="margin:4px 0 8px">The check found little backing vocals in vocals.ogg (about ${esc(String(-b.backing_db))} dB below the whole vocal track).</p>`
     : `<p class="note" style="margin:4px 0 8px">Not checked for backing vocals yet (Library &amp; splitting → Backing vocals).</p>`;
-  const prepared = lib.songs.find(x => x.kind === "backing" && x.source === source);
   if (prepared) return `<div class="card"><b>Backing vocals</b>${found}
     <p style="margin:4px 0 8px">A lead/backing split is prepared for review.</p>
     <button class="btn primary" data-backing-review="${esc(prepared.folder)}">Listen and decide</button></div>`;
   return `<div class="card"><b>Backing vocals</b>${found}
-    <button class="btn ${b.verdict === "likely" ? "primary" : ""}" id="backing-move">Move backing vocals into song.ogg</button>
-    <p class="note">Splits vocals.ogg into lead and backing vocals (about a minute). vocals.ogg keeps the lead, the backing vocals move to song.ogg,
+    <button class="btn ${b.verdict === "likely" ? "primary" : ""}" id="backing-prepare-one">Prepare for review</button>
+    <button class="btn" id="backing-move">Move backing vocals into song.ogg</button>
+    <p class="note">Prepare for review splits it (about 30 seconds) for the review screen, where you can listen and edit which parts are lead or backing
+      before committing. Move splits vocals.ogg into lead and backing vocals (about a minute). vocals.ogg keeps the lead, the backing vocals move to song.ogg,
       so they keep playing when you miss. Doubled leads and close harmonies don't always split cleanly. The current files are kept, so you can put them back,
       and undoing the commit removes everything as before.</p><div class="status-msg" id="backing-msg"></div></div>`;
 }
@@ -351,6 +364,15 @@ function wireBacking(source, e) {
       await refresh(`song:${source}`);
     } catch (err) { msg(err.message, true); move.disabled = false; }
   };
+  const prep = $("#backing-prepare-one");
+  if (prep) prep.onclick = async () => {
+    prep.disabled = true; msg("Splitting lead and backing vocals… (about 30 seconds; longer the first time, while the model loads)");
+    try {
+      const { job } = await api("backing/prepare-one", { source });
+      const { folder } = await waitJob(job, step => msg(`Preparing (${step}…)`));
+      await refresh(folder ? `folder:${folder}` : `song:${source}`);
+    } catch (err) { msg(err.message, true); prep.disabled = false; }
+  };
   const undo = $("#backing-undo");
   if (undo) undo.onclick = async () => {
     if (!confirm("Put vocals.ogg and song.ogg back as they were, with the backing vocals in vocals.ogg?")) return;
@@ -365,30 +387,35 @@ function renderBackingScan() {
   if (!box) return;
   const p = lib.backing_scan || {};
   const staged = lib.songs.filter(s => s.kind === "backing");
-  const unflagged = staged.filter(s => !(s.flags || []).length);
+  const unflagged = staged.filter(s => !(s.flags || []).length || (s.edits || []).length);  // edited ones were listened to
   const stagedSources = new Set(staged.map(s => s.source));
   const committed = Object.entries(lib.state).filter(([, e]) => e.status === "committed" && e.kind !== "sng");
   const checked = committed.filter(([, e]) => e.backing?.verdict || e.backing?.moved);
   const likely = committed.filter(([, e]) => e.backing?.verdict === "likely" && !e.backing?.moved)
     .sort((a, b) => b[1].backing.backing_db - a[1].backing.backing_db);
   const moved = committed.filter(([, e]) => e.backing?.moved).length;
+  const toEditAgain = committed.filter(([source, e]) => e.backing?.moved && !stagedSources.has(source)).length;
+  const committable = unflagged.filter(s => !s.again);
   const toPrepare = likely.filter(([source]) => !stagedSources.has(source)).length;
   box.innerHTML = `
     <div class="row">
       <button class="btn" id="backing-start" ${p.running ? "disabled" : ""}>Check committed songs</button>
       <button class="btn" id="backing-prepare" ${p.running || !toPrepare ? "disabled" : ""}>Prepare ${toPrepare || ""} likely song${toPrepare === 1 ? "" : "s"} for review</button>
-      <button class="btn" id="backing-commit-all" ${p.running || !unflagged.length ? "disabled" : ""}>Commit all ${unflagged.length || ""} unflagged</button>
+      <button class="btn" id="backing-commit-all" ${p.running || !committable.length ? "disabled" : ""}>Commit all ${committable.length || ""} unflagged</button>
+      <button class="btn" id="backing-prepare-again" ${p.running || !toEditAgain ? "disabled" : ""}>Prepare ${toEditAgain || ""} moved song${toEditAgain === 1 ? "" : "s"} to edit again</button>
       <button class="btn" id="backing-stop" ${p.running ? "" : "disabled"}>Stop</button>
     </div>
-    <p class="note">${p.running && p.job === "prepare" ? `Preparing${p.current ? ` <b>${esc(p.current)}</b>` : ""}: ${p.done || 0} of ${p.total || 0} done
+    <p class="note">${p.running && p.job?.startsWith("prepare") ? `Preparing${p.job === "prepare-again" ? " to edit again" : ""}${p.current ? ` <b>${esc(p.current)}</b>` : ""}: ${p.done || 0} of ${p.total || 0} done
         (about 30 seconds each); they appear under “Backing vocals to review” on the left as they're ready.`
       : p.running ? `Checking${p.current ? ` <b>${esc(p.current)}</b>` : ""}: ${p.done || 0} of ${p.total || 0} done, ${p.likely || 0} likely so far.`
       : `${checked.length} of ${committed.length} committed songs checked · ${likely.length} likely to have backing vocals · ${moved} moved.`}
       ${p.error ? `<span class="warn">Stopped: ${esc(p.error)}</span>` : ""}
       ${!p.running && (p.failed || []).length ? `<span class="warn">Couldn't prepare: ${esc(p.failed.join("; "))}</span>` : ""}</p>
     ${staged.length ? `<p class="note">${staged.length} prepared split${staged.length === 1 ? "" : "s"} waiting under “Backing vocals to review”
-      (${staged.length - unflagged.length} flagged: the lead seems to be missing where the chart has singing, so listen to those).
-      Commit all writes the unflagged ones without listening; each can still be put back from its song's page.</p>` : ""}
+      (${staged.length - unflagged.length} flagged: the lead seems to be missing where the chart has singing, so listen to those, and fix them with “Edit lead and backing”).
+      Commit all writes the unflagged ones without listening (not the ones prepared to edit again); each can still be put back from its song's page.</p>` : ""}
+    ${moved ? `<p class="note">Songs whose backing vocals were already moved can be split again from the kept originals, to edit which parts are
+      lead or backing: “Prepare moved songs to edit again” (unedited ones first), or “Edit again” on a song's page.</p>` : ""}
     <div class="status-msg" id="backing-msg"></div>
     ${likely.length ? `<details ${likely.length <= 30 ? "open" : ""}><summary style="text-transform:none;letter-spacing:0">Likely to have backing vocals (${likely.length}), most first</summary>
       <table style="margin-top:6px"><thead><tr><th>Song</th><th>Backing vs vocal track</th><th></th></tr></thead><tbody>
@@ -401,8 +428,12 @@ function renderBackingScan() {
     try { await api("backing/prepare", {}); await refresh(); }
     catch (err) { const m = $("#backing-msg"); m.textContent = err.message; m.className = "status-msg err"; }
   };
+  $("#backing-prepare-again").onclick = async () => {
+    try { await api("backing/prepare-again", {}); await refresh(); }
+    catch (err) { const m = $("#backing-msg"); m.textContent = err.message; m.className = "status-msg err"; }
+  };
   $("#backing-commit-all").onclick = async () => {
-    if (!confirm(`Commit all ${unflagged.length} unflagged backing-vocal splits without listening to them?`)) return;
+    if (!confirm(`Commit all ${committable.length} unflagged backing-vocal splits without listening to them?`)) return;
     const m = $("#backing-msg");
     try {
       const r = await api("backing/commit-all", {});
@@ -428,10 +459,15 @@ async function fetchBuffers(song, list) {
 async function loadStaged(song) {
   stop();
   ctx = ctx || new AudioContext();
-  cur = song; buffers = {}; offset = 0; mode = "split"; mute = {}; solo = {}; vol = {};
+  cur = song; buffers = {}; offset = 0; mode = "split"; mute = {}; solo = {}; vol = {}; editSel = null;
   $("#main").innerHTML = `<h2>${esc(song.song)}</h2><p class="loading">Loading audio…</p>`;
   const wanted = [["original", song.original_file || "original.ogg"]];
-  for (const f of song.files) if (f !== "original") wanted.push([`split/${f}`, `${f}.ogg`]);
+  song.editable = song.kind === "backing" && song.has_before && song.raw.includes("vocals_lead") && song.raw.includes("vocals_backing");
+  if (song.editable) {  // vocals.ogg and song.ogg are built live from these (see startRouting)
+    song.edits = song.edits || [];
+    wanted.push(["raw/vocals_lead", "raw/vocals_lead.ogg"], ["raw/vocals_backing", "raw/vocals_backing.ogg"], ["before/song", "before/song.ogg"]);
+  }
+  for (const f of song.files) if (f !== "original" && !(song.editable && (f === "vocals" || f === "song"))) wanted.push([`split/${f}`, `${f}.ogg`]);
   for (const f of song.truth) wanted.push([`truth/${f}`, `truth/${f}.ogg`]);
   await fetchBuffers(song, wanted);
   if (cur !== song) return;
@@ -459,6 +495,15 @@ function decideCard(s, added, songFolder) {
     ? `adds notes.mid (converted from notes.chart, with the vocals) and replaces song.ini, keeping the originals as
        song.ini.orig and notes.chart.orig (so the game doesn't read the .chart instead)`
     : "replaces notes.mid and song.ini with the versions that have the vocals, keeping the originals as .orig";
+  if (s.kind === "backing" && s.again) {
+    return `<div class="card">
+      <h3>Decide</h3>
+      <div class="row"><button class="btn primary" id="commit">Commit: replace vocals.ogg and song.ogg</button><button class="btn" id="skip">Discard</button></div>
+      <p class="note">Commit replaces vocals.ogg and song.ogg in <b>${esc(songFolder)}</b> with this split and your edits. The originals stay kept as
+        <code>vocals.ogg.prebacking</code> and <code>song.ogg.prebacking</code>, so putting them back from the song's page still works.
+        Discard leaves the song folder as it is now.</p>
+      <div class="status-msg" id="decide-msg"></div></div>`;
+  }
   if (s.kind === "backing") {
     return `<div class="card">
       <h3>Decide</h3>
@@ -521,7 +566,8 @@ function render() {
 
   $("#main").innerHTML = `
     <h2>${esc(s.song)}</h2>
-    <div class="meta">${isBacking ? "Committed earlier · its vocals.ogg split into lead and backing vocals, waiting for you to commit or discard it"
+    <div class="meta">${isBacking && s.again ? `Backing vocals moved earlier · split again from the kept originals${(s.edits || []).length ? ", with the edits you committed" : ""}, to edit again`
+      : isBacking ? "Committed earlier · its vocals.ogg split into lead and backing vocals, waiting for you to commit or discard it"
       : isDraft ? `${lib.state[s.source]?.status === "stems" ? "Has its own stems" : "Committed earlier"} · vocals charted from its vocals.ogg, waiting for you to commit the chart`
       : `${esc(s.model)} · split in ${s.seconds}s${isBench ? " · accuracy test: mix of the song's real stems" : ""}`}</div>
     ${flags.length ? `<div class="card flags"><b>Worth a closer listen</b><ul>${flags.map(f => `<li>${esc(f)}</li>`).join("")}</ul>
@@ -529,7 +575,7 @@ function render() {
         : "Try a variant below: “fill from other” gives an instrument the model's unclassified audio while it is charted."}</div></div>` : ""}
     ${isBench || isBacking ? "" : vocalsCard(s)}
     ${isBacking ? `<div class="card"><b>Listen before committing</b><p class="note" style="margin:4px 0 0">Solo <b>Vocals</b> to hear what's left as the lead,
-      and under Raw model outputs solo <b>vocals: backing</b> to hear what moves to song.ogg (<b>vocals</b> there is vocals.ogg as it is now).
+      and under Raw model outputs solo <b>vocals: backing</b> to hear what moves to song.ogg (<b>vocals</b> there is ${s.again ? "the original vocals.ogg, before the backing vocals were moved" : "vocals.ogg as it is now"}).
       Hold-to-miss isn't simulated for vocals: mute Vocals to hear what plays when you miss. Doubled leads, duets and close harmonies don't always split cleanly.</p></div>` : ""}
     <div class="card transport row">
       <button class="btn primary" id="play">Play</button>
@@ -546,6 +592,7 @@ function render() {
     </div>
     <table><thead><tr><th>Track</th><th>Status</th><th></th><th>Volume</th><th>Chart notes vs audio</th></tr></thead><tbody>${rows}</tbody></table>
     <p class="legend">Timeline:<i style="background:var(--chart)"></i>charted notes<i style="background:var(--audio)"></i>audio in this track (brighter = louder)</p>
+    ${editorCard(s)}
     ${isBench ? "" : isDraft ? decideCard(s, added, songFolder) : `<div class="grid2">
       ${decideCard(s, added, songFolder)}
       <div class="card">
@@ -572,9 +619,10 @@ function render() {
   document.querySelectorAll("[data-mute]").forEach(b => b.onclick = () => { mute[b.dataset.mute] = !mute[b.dataset.mute]; update(); });
   document.querySelectorAll("[data-solo]").forEach(b => b.onclick = () => { solo[b.dataset.solo] = !solo[b.dataset.solo]; update(); });
   document.querySelectorAll("[data-vol]").forEach(r => r.oninput = () => { vol[r.dataset.vol] = r.value / 100; update(); });
-  document.querySelectorAll("canvas.tl").forEach(c => {
+  document.querySelectorAll("canvas.tl:not(#edit-strip)").forEach(c => {
     c.onclick = e => { const r = c.getBoundingClientRect(); seek((e.clientX - r.left) / r.width * duration); };
   });
+  wireEditor(s);
   const miss = $("#miss");
   if (miss) {
     miss.onpointerdown = () => { missHeld = true; update(); };
@@ -734,10 +782,15 @@ function wireDecisions(s) {
       const next = rest.find(b => b.song.localeCompare(s.song) > 0) || rest[0];
       document.querySelectorAll("#commit, #skip").forEach(b => b.disabled = true);
       msg("#decide-msg", working);
-      try { stop(); await api(action, { folder: s.folder }); await refresh(next ? `folder:${next.folder}` : `song:${s.source}`); }
+      try {
+        stop();
+        if (action === "backing/commit" && s.editable) { clearTimeout(editSaveTimer); await api("backing/edits", { folder: s.folder, edits: s.edits || [] }); }
+        await api(action, { folder: s.folder });
+        await refresh(next ? `folder:${next.folder}` : `song:${s.source}`);
+      }
       catch (err) { msg("#decide-msg", err.message, true); document.querySelectorAll("#commit, #skip").forEach(b => b.disabled = false); }
     };
-    $("#commit").onclick = () => act("backing/commit", "Committing…");
+    $("#commit").onclick = () => act("backing/commit", (s.edits || []).length ? "Committing… (building vocals.ogg and song.ogg with your edits)" : "Committing…");
     $("#skip").onclick = () => act("backing/discard", "Discarding…");
     return;
   }
@@ -789,7 +842,8 @@ function wireDecisions(s) {
 
 function drawTimelines(t = null) {
   const chartCol = css("--chart"), audioCol = css("--audio"), trackCol = css("--track"), headCol = css("--text");
-  document.querySelectorAll("canvas.tl").forEach(c => {
+  drawEditStrip(t);
+  document.querySelectorAll("canvas.tl:not(#edit-strip)").forEach(c => {
     const w = c.clientWidth, h = c.clientHeight, dpr = devicePixelRatio || 1;
     if (!w) return;
     if (c.width !== w * dpr) { c.width = w * dpr; c.height = h * dpr; }
@@ -847,6 +901,7 @@ function start() {
   sources = []; gains = {};
   const when = ctx.currentTime + 0.05;
   for (const [key, buf] of Object.entries(buffers)) {
+    if (key.startsWith("before/")) continue;
     const src = ctx.createBufferSource(); src.buffer = buf;
     const g = ctx.createGain(); g.gain.value = gainFor(key);
     src.connect(g).connect(ctx.destination);
@@ -854,6 +909,7 @@ function start() {
     sources.push(src); gains[key] = g;
   }
   startedAt = when - offset; playing = true;
+  if (cur.editable) startRouting(when);
   $("#play").textContent = "Pause";
   requestAnimationFrame(tick);
 }
@@ -861,8 +917,183 @@ function start() {
 function stop(keepOffset = true) {
   if (playing && keepOffset) offset = ctx.currentTime - startedAt;
   for (const s of sources) { try { s.stop(); } catch {} }
-  sources = []; gains = {}; playing = false;
+  sources = []; gains = {}; playing = false; routing = null;
   const p = $("#play"); if (p) p.textContent = "Play";
+}
+
+// Lead and backing each feed the Vocals track (share a, b) and the Song track (1 - a, 1 - b), with song.ogg
+// as it is in the song folder: the same sums commit writes (library.apply_backing_edits).
+const EDIT_SHARES = { lead: [1, 1], backing: [0, 0], swap: [0, 1] }, EDIT_FADE = 0.03;
+const EDIT_LABEL = { lead: "All to lead", backing: "All to backing", swap: "Swapped" };
+const EDIT_COLOR = { lead: "rgba(80, 190, 110, 0.45)", backing: "rgba(230, 150, 60, 0.5)", swap: "rgba(160, 120, 230, 0.5)" };
+
+function sharesAt(t) {
+  const e = (cur.edits || []).find(([a, b]) => t >= a && t < b);
+  return e ? EDIT_SHARES[e[2]] : [1, 0];
+}
+
+function startRouting(when) {
+  const vocalsBus = ctx.createGain(), songBus = ctx.createGain();
+  vocalsBus.connect(ctx.destination); songBus.connect(ctx.destination);
+  gains["split/vocals"] = vocalsBus; gains["split/song"] = songBus;
+  vocalsBus.gain.value = gainFor("split/vocals"); songBus.gain.value = gainFor("split/song");
+  routing = {};
+  const feed = (key, toVocals, toSong) => {
+    const buf = buffers[key];
+    if (!buf) return;
+    const src = ctx.createBufferSource(); src.buffer = buf;
+    if (toVocals) { const g = ctx.createGain(); src.connect(g).connect(vocalsBus); routing[toVocals] = g; }
+    if (toSong) { const g = ctx.createGain(); src.connect(g).connect(songBus); routing[toSong] = g; }
+    if (!toVocals && !toSong) src.connect(songBus);
+    src.start(when, Math.min(offset, buf.duration));
+    sources.push(src);
+  };
+  feed("raw/vocals_lead", "leadV", "leadS");
+  feed("raw/vocals_backing", "backV", "backS");
+  feed("before/song", null, null);
+  scheduleRouting();
+}
+
+function scheduleRouting() {
+  if (!routing || !playing) return;
+  const now = ctx.currentTime, t0 = Math.max(0, now - startedAt);
+  const edges = [...new Set((cur.edits || []).flat().filter(x => typeof x === "number"))].filter(x => x > t0).sort((a, b) => a - b);
+  const set = (param, f) => {
+    param.cancelScheduledValues(now);
+    param.setValueAtTime(f(sharesAt(t0)), now);
+    for (const x of edges) {
+      const at = startedAt + x;
+      param.setValueAtTime(f(sharesAt(x - 1e-4)), Math.max(now, at - EDIT_FADE / 2));
+      param.linearRampToValueAtTime(f(sharesAt(x + 1e-4)), at + EDIT_FADE / 2);
+    }
+  };
+  set(routing.leadV.gain, ([a]) => a); set(routing.leadS.gain, ([a]) => 1 - a);
+  set(routing.backV.gain, ([, b]) => b); set(routing.backS.gain, ([, b]) => 1 - b);
+}
+
+function editorCard(s) {
+  if (s.kind !== "backing") return "";
+  if (!s.editable) return `<div class="card"><b>Edit lead and backing</b><p class="note">Not available for this split: song.ogg in the song folder
+    changed since it was prepared, or the split's files are missing. Discard it and prepare it again to edit.</p></div>`;
+  return `<div class="card" id="editor">
+    <h3>Edit lead and backing</h3>
+    <p class="note" style="margin-top:0">Drag across the strip to select a stretch (or click a purple vocal phrase; shift-click adds the next one),
+      then choose where its singing goes. You hear the change straight away in “Split stems”; commit writes exactly that.</p>
+    <canvas class="tl" id="edit-strip" style="height:46px; cursor:crosshair"></canvas>
+    <div class="row" style="margin-top:8px">
+      <span class="note" id="edit-sel" style="min-width:150px">No selection</span>
+      <button class="btn small" data-edit="lead" title="Everything sung here stays in vocals.ogg">All to lead</button>
+      <button class="btn small" data-edit="backing" title="Everything sung here goes to song.ogg">All to backing</button>
+      <button class="btn small" data-edit="swap" title="The model's backing becomes the lead here, and the other way round">Swap</button>
+      <button class="btn small" data-edit="model" title="Back to the model's split here">Model's split</button>
+      <span class="note" id="edit-save"></span>
+    </div>
+    <div id="edit-list"></div>
+  </div>`;
+}
+
+function renderEditList() {
+  const box = $("#edit-list");
+  if (!box) return;
+  const edits = cur.edits || [];
+  box.innerHTML = edits.length ? `<table style="margin-top:8px"><tbody>${edits.map(([a, b, m], i) => `<tr>
+      <td><i style="display:inline-block;width:10px;height:10px;background:${EDIT_COLOR[m]};margin-right:6px"></i>${EDIT_LABEL[m]}</td>
+      <td>${fmtT(a)} – ${fmtT(b)}</td>
+      <td><button class="btn small" data-edit-go="${i}">Play from here</button> <button class="btn small" data-edit-del="${i}">Remove</button></td></tr>`).join("")}
+    </tbody></table>` : `<p class="note">No edits: the model's split is used everywhere.</p>`;
+  box.querySelectorAll("[data-edit-go]").forEach(b => b.onclick = () => { seek(Math.max(0, edits[+b.dataset.editGo][0] - 2)); if (!playing) toggle(); });
+  box.querySelectorAll("[data-edit-del]").forEach(b => b.onclick = () => setEdits(edits.filter((_, i) => i !== +b.dataset.editDel)));
+}
+
+const fmtT = t => `${fmt(t)}.${Math.floor((t % 1) * 10)}`;
+
+function applyEdit(modeName) {
+  if (!editSel) return;
+  const [a, b] = editSel;
+  const cut = [];
+  for (const [c, d, m] of cur.edits || []) {  // the selection replaces what it covers
+    if (d <= a || c >= b) { cut.push([c, d, m]); continue; }
+    if (c < a) cut.push([c, a, m]);
+    if (d > b) cut.push([b, d, m]);
+  }
+  if (modeName !== "model") cut.push([a, b, modeName]);
+  cut.sort((x, y) => x[0] - y[0]);
+  const merged = [];
+  for (const e of cut) {
+    const last = merged[merged.length - 1];
+    if (last && last[2] === e[2] && Math.abs(last[1] - e[0]) < 1e-6) last[1] = e[1]; else merged.push([...e]);
+  }
+  setEdits(merged);
+}
+
+function setEdits(edits) {
+  const s = cur;
+  s.edits = edits.map(([a, b, m]) => [Math.round(a * 1000) / 1000, Math.round(b * 1000) / 1000, m]);
+  scheduleRouting(); renderEditList(); drawTimelines(playing ? ctx.currentTime - startedAt : offset);
+  const note = $("#edit-save"); if (note) note.textContent = "Saving…";
+  clearTimeout(editSaveTimer);
+  editSaveTimer = setTimeout(async () => {
+    try {
+      const r = await api("backing/edits", { folder: s.folder, edits: s.edits });
+      const same = lib.songs.find(x => x.folder === s.folder); if (same) same.edits = r.edits;
+      if (cur === s && $("#edit-save")) $("#edit-save").textContent = "Saved";
+    } catch (err) { if (cur === s && $("#edit-save")) { $("#edit-save").textContent = err.message; $("#edit-save").className = "note warn"; } }
+  }, 400);
+}
+
+function wireEditor(s) {
+  const c = $("#edit-strip");
+  if (!c) return;
+  const phrases = (s.chart || {}).vocals || [];
+  const timeAt = e => { const r = c.getBoundingClientRect(); return Math.max(0, Math.min(duration, (e.clientX - r.left) / r.width * duration)); };
+  const showSel = () => {
+    $("#edit-sel").textContent = editSel ? `Selected ${fmtT(editSel[0])} – ${fmtT(editSel[1])}` : "No selection";
+    document.querySelectorAll("[data-edit]").forEach(b => b.disabled = !editSel);
+    drawTimelines(playing ? ctx.currentTime - startedAt : offset);
+  };
+  let down = null;
+  c.onpointerdown = e => { c.setPointerCapture(e.pointerId); down = { x: e.clientX, t: timeAt(e) }; };
+  c.onpointermove = e => {
+    if (!down || Math.abs(e.clientX - down.x) < 4) return;
+    const t = timeAt(e); editSel = [Math.min(down.t, t), Math.max(down.t, t)]; showSel();
+  };
+  c.onpointerup = e => {
+    if (!down) return;
+    const dragged = Math.abs(e.clientX - down.x) >= 4, t = down.t;
+    down = null;
+    if (dragged) return;
+    const ph = phrases.find(([a, b]) => t >= a && t <= b);
+    if (ph) { editSel = e.shiftKey && editSel ? [Math.min(editSel[0], ph[0]), Math.max(editSel[1], ph[1])] : [ph[0], ph[1]]; showSel(); }
+    else { editSel = null; showSel(); seek(t); }
+  };
+  document.querySelectorAll("[data-edit]").forEach(b => b.onclick = () => applyEdit(b.dataset.edit));
+  showSel(); renderEditList();
+}
+
+function drawEditStrip(t) {
+  const c = $("#edit-strip");
+  if (!c || !cur?.editable) return;
+  const w = c.clientWidth, h = c.clientHeight, dpr = devicePixelRatio || 1;
+  if (!w) return;
+  if (c.width !== w * dpr) { c.width = w * dpr; c.height = h * dpr; }
+  const g = c.getContext("2d"), x = s => s / duration * w;
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.fillStyle = css("--track"); g.fillRect(0, 0, w, h);
+  for (const [a, b, m] of cur.edits || []) { g.fillStyle = EDIT_COLOR[m]; g.fillRect(x(a), 0, Math.max(1, x(b) - x(a)), h); }
+  g.fillStyle = css("--chart");
+  for (const [a, b] of (cur.chart || {}).vocals || []) g.fillRect(x(a), 2, Math.max(1, x(b) - x(a)), 10);
+  g.fillStyle = css("--audio");
+  ((cur.activity || {})["raw/vocals"] || []).forEach((db, i) => {
+    if (db < -40) return;
+    g.globalAlpha = Math.min(1, Math.max(0.15, (db + 40) / 40));
+    g.fillRect(x(i), 15, Math.max(1, x(i + 1) - x(i)), h - 17);
+  });
+  g.globalAlpha = 1;
+  for (const [a, b, m] of cur.edits || []) {  // a solid band along the bottom, so edits show over loud audio
+    g.fillStyle = EDIT_COLOR[m].replace(/[\d.]+\)$/, "1)"); g.fillRect(x(a), h - 6, Math.max(1, x(b) - x(a)), 6);
+  }
+  if (editSel) { g.strokeStyle = css("--text"); g.lineWidth = 2; g.strokeRect(x(editSel[0]) + 1, 1, Math.max(2, x(editSel[1]) - x(editSel[0]) - 2), h - 2); }
+  if (t !== null) { g.fillStyle = css("--text"); g.fillRect(x(t), 0, 1.5, h); }
 }
 
 function toggle() { if (!cur) return; playing ? stop() : start(); }

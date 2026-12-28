@@ -160,9 +160,25 @@ seconds per song) into staging, without touching the song folders. They appear u
 outputs, *vocals: backing* is what moves to song.ogg), then **Commit** or **Discard** each one.
 Splits where the lead goes missing in much of the charted singing are flagged: the model
 probably took lead singing for backing there. **Commit all unflagged** commits the rest
-without listening.
+without listening (and flagged ones you've edited).
 
-On a committed song's page, **Move backing vocals into song.ogg** splits the whole vocals.ogg
+Where the model got it wrong, fix it under **Edit lead and backing** on the review screen:
+drag across the strip (or click a charted vocal phrase; shift-click adds the next one) and
+choose **All to lead** (everything sung there stays in vocals.ogg), **All to backing**
+(everything goes to song.ogg), **Swap** (the model's backing becomes the lead there, and the
+other way round) or **Model's split**. You hear the result straight away in *Split stems*, and
+commit writes exactly that. Edits are saved with the prepared split. They work on stretches of
+time: where the lead and a harmony sing at once, both go one way, or swap.
+
+Songs whose backing vocals were already moved can be edited again: **Edit again** on the song's
+page, or **Prepare N moved songs to edit again** for all of them (unedited ones first). Each is
+split again from its kept `vocals.ogg.prebacking` and `song.ogg.prebacking`, starting with the
+edits it was committed with (edits committed before this existed weren't saved). Committing it
+replaces vocals.ogg and song.ogg and leaves the `.prebacking` originals as they are, so putting
+them back still works. *Commit all unflagged* leaves these for you to listen to.
+
+On a committed song's page, **Prepare for review** stages one song the same way, and
+**Move backing vocals into song.ogg** splits the whole vocals.ogg and commits it straight away
 (about a minute): vocals.ogg keeps the lead and the backing vocals are added to song.ogg. The
 two files as they were stay in the folder as `vocals.ogg.prebacking` and `song.ogg.prebacking`
 (not `.ogg`, so YARG doesn't play them). **Put the backing vocals back** restores them exactly,
