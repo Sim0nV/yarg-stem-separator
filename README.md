@@ -188,9 +188,11 @@ Splits where the lead goes missing in much of the charted singing are flagged: t
 probably took lead singing for backing there. **Commit all unflagged** commits the rest
 without listening (and flagged ones you've edited).
 
-Where the model got it wrong, fix it under **Edit lead and backing** on the review screen:
-drag across the strip (or click a charted vocal phrase; shift-click adds the next one) and
-choose **All to lead** (everything sung there stays in vocals.ogg), **All to backing**
+Where the model got it wrong, fix it under **Edit lead and backing** on the review screen.
+It shows the lead and the backing vocals in a lane each, with your edits applied; click
+anywhere to jump there. Zoom in with the + button or Ctrl+wheel to see single words, and move along
+with the scrollbar or Shift+wheel. Drag across the lanes (or click a charted vocal phrase; shift-click
+adds the next one) and choose **All to lead** (everything sung there stays in vocals.ogg), **All to backing**
 (everything goes to song.ogg), **Swap** (the model's backing becomes the lead there, and the
 other way round) or **Model's split**. You hear the result straight away in *Split stems*, and
 commit writes exactly that. Edits are saved with the prepared split. They work on stretches of
