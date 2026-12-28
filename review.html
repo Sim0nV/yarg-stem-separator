@@ -8,12 +8,12 @@
   :root {
     --bg: #f6f6f4; --panel: #ffffff; --text: #1d1d1b; --muted: #6b6b66; --line: #e2e1dc;
     --accent: #3b6fd8; --accent-text: #ffffff; --keep: #2f8a4c; --skip: #9a9a93; --warn: #c2571a; --danger: #b8322a;
-    --chart: #8a6fd8; --audio: #2f8a4c; --track: #ecebe6; --warn-bg: #fbefe6;
+    --chart: #8a6fd8; --audio: #2f8a4c; --backing: #cf6a1c; --track: #ecebe6; --warn-bg: #fbefe6;
   }
   @media (prefers-color-scheme: dark) {
     :root { --bg: #161615; --panel: #20201e; --text: #ecebe6; --muted: #9b9a93; --line: #34332f;
       --accent: #6d97ee; --accent-text: #0f0f0e; --keep: #5bbf7a; --skip: #77766f; --warn: #ec8b52; --danger: #ef6b62;
-      --chart: #a68cf0; --audio: #5bbf7a; --track: #2b2a27; --warn-bg: #3a2a1f; }
+      --chart: #a68cf0; --audio: #5bbf7a; --backing: #f0a04b; --track: #2b2a27; --warn-bg: #3a2a1f; }
   }
   * { box-sizing: border-box; }
   body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
@@ -60,6 +60,12 @@
   td small { color: var(--muted); }
   td.tl { width: 34%; min-width: 200px; }
   canvas.tl { width: 100%; height: 30px; display: block; cursor: pointer; border-radius: 3px; }
+  .lanes { display: grid; grid-template-columns: 92px 1fr; gap: 8px; margin-top: 8px; }
+  .lanes canvas { width: 100%; height: 132px; display: block; cursor: crosshair; border-radius: 3px; touch-action: pan-y; }
+  #edit-scroll { overflow-x: scroll; visibility: hidden; scrollbar-color: var(--muted) var(--track); } #edit-scroll div { height: 1px; }
+  .lane-names { font-size: 12px; line-height: 1.25; }
+  .lane-names div { display: flex; flex-direction: column; justify-content: center; }
+  .lane-names small { color: var(--muted); }
   .tag { font-size: 12px; padding: 1px 6px; border-radius: 4px; border: 1px solid currentColor; white-space: nowrap; }
   .keep { color: var(--keep); } .skip { color: var(--skip); } .warn, small.warn { color: var(--warn); }
   .small { padding: 4px 9px; font-size: 12px; }
@@ -484,7 +490,7 @@ async function fetchBuffers(song, list) {
 async function loadStaged(song) {
   stop();
   ctx = ctx || new AudioContext();
-  cur = song; buffers = {}; offset = 0; mode = "split"; mute = {}; solo = {}; vol = {}; editSel = null;
+  cur = song; buffers = {}; offset = 0; mode = "split"; mute = {}; solo = {}; vol = {}; editSel = editHover = editView = null;
   $("#main").innerHTML = `<h2>${esc(song.song)}</h2><p class="loading">Loading audio…</p>`;
   const wanted = [["original", song.original_file || "original.ogg"]];
   song.editable = (song.kind === "backing" || song.kind === "split") && song.has_before && song.raw.includes("vocals_lead") && song.raw.includes("vocals_backing");
@@ -647,7 +653,7 @@ function render() {
   document.querySelectorAll("[data-mute]").forEach(b => b.onclick = () => { mute[b.dataset.mute] = !mute[b.dataset.mute]; update(); });
   document.querySelectorAll("[data-solo]").forEach(b => b.onclick = () => { solo[b.dataset.solo] = !solo[b.dataset.solo]; update(); });
   document.querySelectorAll("[data-vol]").forEach(r => r.oninput = () => { vol[r.dataset.vol] = r.value / 100; update(); });
-  document.querySelectorAll("canvas.tl:not(#edit-strip)").forEach(c => {
+  document.querySelectorAll("canvas.tl").forEach(c => {
     c.onclick = e => { const r = c.getBoundingClientRect(); seek((e.clientX - r.left) / r.width * duration); };
   });
   wireEditor(s);
@@ -927,7 +933,7 @@ function wireDecisions(s) {
 function drawTimelines(t = null) {
   const chartCol = css("--chart"), audioCol = css("--audio"), trackCol = css("--track"), headCol = css("--text");
   drawEditStrip(t);
-  document.querySelectorAll("canvas.tl:not(#edit-strip)").forEach(c => {
+  document.querySelectorAll("canvas.tl").forEach(c => {
     const w = c.clientWidth, h = c.clientHeight, dpr = devicePixelRatio || 1;
     if (!w) return;
     if (c.width !== w * dpr) { c.width = w * dpr; c.height = h * dpr; }
@@ -994,7 +1000,7 @@ function start() {
   }
   startedAt = when - offset; playing = true;
   if (cur.editable) startRouting(when);
-  $("#play").textContent = "Pause";
+  document.querySelectorAll("#play, #edit-play").forEach(b => b.textContent = "Pause");
   requestAnimationFrame(tick);
 }
 
@@ -1002,7 +1008,7 @@ function stop(keepOffset = true) {
   if (playing && keepOffset) offset = ctx.currentTime - startedAt;
   for (const s of sources) { try { s.stop(); } catch {} }
   sources = []; gains = {}; playing = false; routing = null;
-  const p = $("#play"); if (p) p.textContent = "Play";
+  document.querySelectorAll("#play, #edit-play").forEach(b => b.textContent = "Play");
 }
 
 // Lead and backing each feed the Vocals track (share a, b) and the Song track (1 - a, 1 - b), with song.ogg
@@ -1074,9 +1080,26 @@ function editorCard(s) {
     changed since it was prepared, or the split's files are missing. Discard it and prepare it again to edit.</p></div>`;
   return `<div class="card" id="editor">
     <h3>Edit lead and backing</h3>
-    <p class="note" style="margin-top:0">Drag across the strip to select a stretch (or click a purple vocal phrase; shift-click adds the next one),
-      then choose where its singing goes. You hear the change straight away in “Split stems”; commit writes exactly that.</p>
-    <canvas class="tl" id="edit-strip" style="height:46px; cursor:crosshair"></canvas>
+    <p class="note" style="margin-top:0">Click anywhere to jump there (drag along the times to scrub). Drag across the lanes to select a stretch, or click a purple
+      vocal phrase (shift-click adds the next one), then choose where its singing goes. Ctrl+wheel zooms, Shift+wheel moves along. The lanes show the result, edits included;
+      you hear it straight away in “Split stems”, and commit writes exactly that.</p>
+    <div class="row"><button class="btn small" id="edit-play">${playing ? "Pause" : "Play"}</button><span class="time" id="edit-time"></span>
+      <span>Vocals</span>
+      <button class="btn small" data-mute="vocals" title="Mute vocals.ogg (the Lead lane), to hear what's in song.ogg">Mute</button>
+      <button class="btn small" data-solo="vocals" title="Hear only vocals.ogg (the Lead lane)">Solo</button>
+      <span>Zoom</span>
+      <button class="btn small" id="edit-zout" aria-label="Zoom out" title="Zoom out (Ctrl+wheel)">−</button>
+      <button class="btn small" id="edit-zin" aria-label="Zoom in" title="Zoom in on the selection, or else the playhead (Ctrl+wheel)">+</button>
+      <button class="btn small" id="edit-zall" title="Show the whole song">Whole song</button></div>
+    <div class="lanes">
+      <div class="lane-names">
+        <div style="height:${LANES.phrases[0]}px"></div>
+        <div style="height:${LANES.lead[0] - LANES.phrases[0]}px">Phrases</div>
+        <div style="height:${LANES.backing[0] - LANES.lead[0]}px"><b style="color:var(--audio)">Lead</b><small>vocals.ogg</small></div>
+        <div style="height:${LANES.backing[1]}px"><b style="color:var(--backing)">Backing</b><small>song.ogg</small></div>
+      </div>
+      <div style="min-width:0"><canvas id="edit-strip"></canvas><div id="edit-scroll"><div></div></div></div>
+    </div>
     <div class="row" style="margin-top:8px">
       <span class="note" id="edit-sel" style="min-width:150px">No selection</span>
       <button class="btn small" data-edit="lead" title="Everything sung here stays in vocals.ogg">All to lead</button>
@@ -1142,29 +1165,113 @@ function wireEditor(s) {
   const c = $("#edit-strip");
   if (!c) return;
   const phrases = (s.chart || {}).vocals || [];
-  const timeAt = e => { const r = c.getBoundingClientRect(); return Math.max(0, Math.min(duration, (e.clientX - r.left) / r.width * duration)); };
+  const timeAt = e => { const r = c.getBoundingClientRect(); const v = viewNow(); return v.t0 + Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)) * v.span; };
   const showSel = () => {
     $("#edit-sel").textContent = editSel ? `Selected ${fmtT(editSel[0])} – ${fmtT(editSel[1])}` : "No selection";
     document.querySelectorAll("[data-edit]").forEach(b => b.disabled = !editSel);
     drawTimelines(playing ? ctx.currentTime - startedAt : offset);
   };
+  const rowAt = e => { const y = e.clientY - c.getBoundingClientRect().top; return y < LANES.phrases[0] ? "times" : y < LANES.lead[0] ? "phrases" : "lanes"; };
+  const phraseAt = t => { const slack = 2 / c.clientWidth * viewNow().span; return phrases.find(([a, b]) => t >= a - slack && t <= b + slack); };
   let down = null;
-  c.onpointerdown = e => { c.setPointerCapture(e.pointerId); down = { x: e.clientX, t: timeAt(e) }; };
-  c.onpointermove = e => {
-    if (!down || Math.abs(e.clientX - down.x) < 4) return;
-    const t = timeAt(e); editSel = [Math.min(down.t, t), Math.max(down.t, t)]; showSel();
+  const release = () => { if (down?.resume) start(); down = null; };
+  c.onpointerdown = e => {
+    if (e.button) return;
+    c.setPointerCapture(e.pointerId);
+    down = { x: e.clientX, t: timeAt(e), row: rowAt(e), dragged: false, resume: false };
+    if (down.row === "times") { down.resume = playing; if (playing) stop(); seek(down.t); }  // silent while scrubbing
   };
+  c.onpointermove = e => {
+    const t = editHover = timeAt(e);
+    if (down?.row === "times") return seek(t);
+    if (down && (down.dragged ||= Math.abs(e.clientX - down.x) >= 4)) { editSel = [Math.min(down.t, t), Math.max(down.t, t)]; return showSel(); }
+    c.style.cursor = { times: "ew-resize", phrases: phraseAt(t) ? "pointer" : "crosshair", lanes: "crosshair" }[rowAt(e)];
+    drawEditStrip(playing ? ctx.currentTime - startedAt : offset);
+  };
+  c.onpointerleave = () => { editHover = null; drawEditStrip(playing ? ctx.currentTime - startedAt : offset); };
+  c.onpointercancel = release;
   c.onpointerup = e => {
     if (!down) return;
-    const dragged = Math.abs(e.clientX - down.x) >= 4, t = down.t;
-    down = null;
-    if (dragged) return;
-    const ph = phrases.find(([a, b]) => t >= a && t <= b);
-    if (ph) { editSel = e.shiftKey && editSel ? [Math.min(editSel[0], ph[0]), Math.max(editSel[1], ph[1])] : [ph[0], ph[1]]; showSel(); }
-    else { editSel = null; showSel(); seek(t); }
+    const { dragged, t, row } = down;
+    release();
+    if (dragged || row === "times") return;
+    const ph = row === "phrases" && phraseAt(t);
+    if (ph && e.shiftKey && editSel) { editSel = [Math.min(editSel[0], ph[0]), Math.max(editSel[1], ph[1])]; return showSel(); }
+    if (ph) editSel = [ph[0], ph[1]];
+    else if (editSel && (t < editSel[0] || t > editSel[1])) editSel = null;  // clicking inside keeps it, to listen again
+    showSel(); seek(ph ? ph[0] : t);
   };
+  c.onwheel = e => {
+    if (e.ctrlKey) { e.preventDefault(); zoomView(e.deltaY > 0 ? 1.25 : 0.8, timeAt(e)); }
+    else if (editView && (e.shiftKey || e.deltaX)) { e.preventDefault(); setView(editView.t0 + (e.deltaX || e.deltaY) / 800 * editView.span, editView.span); }
+    else return;  // a plain wheel scrolls the page
+    editHover = timeAt(e); drawEditStrip(playhead());
+  };
+  $("#edit-scroll").onscroll = e => {
+    if (!editView) return;
+    const width = e.target.scrollWidth, left = e.target.scrollLeft;
+    if (Math.abs(left - editView.t0 / duration * width) > 1.5) setView(left / width * duration, editView.span);  // moved by hand
+  };
+  $("#edit-zin").onclick = () => zoomView(0.5);
+  $("#edit-zout").onclick = () => zoomView(2);
+  $("#edit-zall").onclick = () => setView(0, duration);
+  setView(viewNow().t0, viewNow().span);
+  $("#edit-play").onclick = toggle;
+  // These act on the split stems, so switch to them if something else is playing.
+  c.closest(".card").querySelectorAll("[data-mute], [data-solo]").forEach(b => b.addEventListener("click", () => { if (mode !== "split") setMode("split"); }));
   document.querySelectorAll("[data-edit]").forEach(b => b.onclick = () => applyEdit(b.dataset.edit));
   showSel(); renderEditList();
+}
+
+// Loudness of a stem, LEVEL_RATE values a second: fine enough to see single words.
+const LEVEL_RATE = 50, levelCache = new WeakMap();
+function levels(buf) {
+  if (!buf) return new Float32Array(0);
+  if (levelCache.has(buf)) return levelCache.get(buf);
+  const step = buf.sampleRate / LEVEL_RATE, out = new Float32Array(Math.ceil(buf.length / step));
+  const chans = Array.from({ length: buf.numberOfChannels }, (_, i) => buf.getChannelData(i));
+  for (let i = 0; i < out.length; i++) {
+    const from = Math.floor(i * step), to = Math.min(buf.length, Math.floor((i + 1) * step));
+    let sum = 0, n = 0;
+    for (const ch of chans) for (let j = from; j < to; j += 4) { sum += ch[j] * ch[j]; n++; }
+    out[i] = n ? Math.sqrt(sum / n) : 0;
+  }
+  levelCache.set(buf, out);
+  return out;
+}
+
+// Rows from the top: times, charted phrases, then what ends up in vocals.ogg and in song.ogg ([top, height] in px).
+const LANES = { phrases: [18, 14], lead: [36, 46], backing: [86, 46] };
+let editHover = null;
+
+// The stretch of the song the lanes show; editView is null for all of it.
+const MIN_SPAN = 3;
+let editView = null;
+const playhead = () => playing ? ctx.currentTime - startedAt : offset;
+const viewNow = () => editView || { t0: 0, span: duration };
+
+function setView(t0, span) {
+  const box = $("#edit-scroll");
+  if (!box) return;
+  span = Math.min(duration, Math.max(MIN_SPAN, span));
+  editView = span >= duration ? null : { t0: Math.max(0, Math.min(t0, duration - span)), span };
+  box.style.visibility = editView ? "visible" : "hidden";
+  box.firstElementChild.style.width = `${duration / span * 100}%`;
+  box.scrollLeft = viewNow().t0 / duration * box.scrollWidth;
+  $("#edit-zin").disabled = span <= MIN_SPAN;
+  $("#edit-zout").disabled = $("#edit-zall").disabled = !editView;
+  drawEditStrip(playhead());
+}
+
+// Zooms around a time, which stays where it is on screen; without one, centres on the selection or the playhead.
+function zoomView(factor, at) {
+  const v = viewNow(), span = Math.min(duration, Math.max(MIN_SPAN, v.span * factor));
+  if (at !== undefined) return setView(at - (at - v.t0) * span / v.span, span);
+  setView((editSel ? (editSel[0] + editSel[1]) / 2 : playhead()) - span / 2, span);
+}
+
+function revealTime(t) {
+  if (editView && (t < editView.t0 || t > editView.t0 + editView.span)) setView(t - editView.span * 0.05, editView.span);
 }
 
 function drawEditStrip(t) {
@@ -1172,31 +1279,68 @@ function drawEditStrip(t) {
   if (!c || !cur?.editable) return;
   const w = c.clientWidth, h = c.clientHeight, dpr = devicePixelRatio || 1;
   if (!w) return;
-  if (c.width !== w * dpr) { c.width = w * dpr; c.height = h * dpr; }
-  const g = c.getContext("2d"), x = s => s / duration * w;
+  if (c.width !== Math.round(w * dpr) || c.height !== Math.round(h * dpr)) { c.width = Math.round(w * dpr); c.height = Math.round(h * dpr); }
+  const time = $("#edit-time"); if (time && t !== null) time.textContent = `${fmtT(Math.max(0, t))} / ${fmt(duration)}`;
+  const g = c.getContext("2d"), { t0, span } = viewNow(), x = s => (s - t0) / span * w, text = css("--text"), muted = css("--muted");
   g.setTransform(dpr, 0, 0, dpr, 0, 0);
-  g.fillStyle = css("--track"); g.fillRect(0, 0, w, h);
-  for (const [a, b, m] of cur.edits || []) { g.fillStyle = EDIT_COLOR[m]; g.fillRect(x(a), 0, Math.max(1, x(b) - x(a)), h); }
-  g.fillStyle = css("--chart");
-  for (const [a, b] of (cur.chart || {}).vocals || []) g.fillRect(x(a), 2, Math.max(1, x(b) - x(a)), 10);
-  g.fillStyle = css("--audio");
-  ((cur.activity || {})["raw/vocals"] || []).forEach((db, i) => {
-    if (db < -40) return;
-    g.globalAlpha = Math.min(1, Math.max(0.15, (db + 40) / 40));
-    g.fillRect(x(i), 15, Math.max(1, x(i + 1) - x(i)), h - 17);
-  });
-  g.globalAlpha = 1;
-  for (const [a, b, m] of cur.edits || []) {  // a solid band along the bottom, so edits show over loud audio
-    g.fillStyle = EDIT_COLOR[m].replace(/[\d.]+\)$/, "1)"); g.fillRect(x(a), h - 6, Math.max(1, x(b) - x(a)), 6);
+  g.clearRect(0, 0, w, h);
+
+  g.font = "11px system-ui, sans-serif"; g.textBaseline = "top"; g.fillStyle = muted;
+  const every = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600].find(s => s / span * w >= 60) || 1200;
+  for (let s = Math.floor(t0 / every) * every; s < t0 + span; s += every) {
+    g.fillRect(x(s), 0, 1, LANES.phrases[0] - 3);
+    if (x(s) + 32 < w) g.fillText(fmt(s), x(s) + 4, 1);
   }
-  if (editSel) { g.strokeStyle = css("--text"); g.lineWidth = 2; g.strokeRect(x(editSel[0]) + 1, 1, Math.max(2, x(editSel[1]) - x(editSel[0]) - 2), h - 2); }
-  if (t !== null) { g.fillStyle = css("--text"); g.fillRect(x(t), 0, 1.5, h); }
+
+  g.fillStyle = css("--track");
+  for (const [top, height] of Object.values(LANES)) g.fillRect(0, top, w, height);
+  g.fillStyle = css("--chart");
+  for (const [a, b] of (cur.chart || {}).vocals || []) g.fillRect(x(a), LANES.phrases[0] + 2, Math.max(1, x(b) - x(a) - 1), LANES.phrases[1] - 4);
+
+  const edits = cur.edits || [];
+  for (const [a, b, m] of edits) {  // edited stretches are tinted, with a solid band along the bottom
+    for (const [top, height] of [LANES.lead, LANES.backing]) {
+      g.fillStyle = EDIT_COLOR[m]; g.globalAlpha = 0.5; g.fillRect(x(a), top, Math.max(1, x(b) - x(a)), height); g.globalAlpha = 1;
+      g.fillStyle = EDIT_COLOR[m].replace(/[\d.]+\)$/, "1)"); g.fillRect(x(a), top + height - 3, Math.max(1, x(b) - x(a)), 3);
+    }
+  }
+
+  // Both lanes use one scale, so a faint trace of the lead in the backing looks faint.
+  const lead = levels(buffers["raw/vocals_lead"]), back = levels(buffers["raw/vocals_backing"]);
+  if (!cur.levelPeak) cur.levelPeak = Math.max(1e-4, lead.reduce((m, v) => Math.max(m, v), 0), back.reduce((m, v) => Math.max(m, v), 0));
+  const peakIn = (data, from, to) => { let m = 0; for (let i = from; i < to && i < data.length; i++) if (data[i] > m) m = data[i]; return m; };
+  const bar = (px, [top, height], level) => {
+    const v = level / cur.levelPeak;
+    if (v < 0.02) return;
+    const size = Math.max(1, Math.pow(v, 0.7) * (height - 8));
+    g.fillRect(px, top + (height - size) / 2, 1, size);
+  };
+  const leadCol = css("--audio"), backCol = css("--backing");
+  for (let px = 0; px < w; px++) {
+    const from = Math.floor((t0 + px / w * span) * LEVEL_RATE), to = Math.max(from + 1, Math.floor((t0 + (px + 1) / w * span) * LEVEL_RATE));
+    const l = peakIn(lead, from, to), b = peakIn(back, from, to), [ls, bs] = sharesAt(t0 + (px + 0.5) / w * span);
+    g.fillStyle = leadCol; bar(px, LANES.lead, Math.max(l * ls, b * bs));
+    g.fillStyle = backCol; bar(px, LANES.backing, Math.max(l * (1 - ls), b * (1 - bs)));
+  }
+
+  if (editSel) {
+    const top = LANES.phrases[0], left = x(editSel[0]), width = Math.max(2, x(editSel[1]) - left);
+    g.fillStyle = text; g.globalAlpha = 0.12; g.fillRect(left, top, width, h - top); g.globalAlpha = 1;
+    g.strokeStyle = text; g.lineWidth = 2; g.strokeRect(left + 1, top + 1, Math.max(1, width - 2), h - top - 2);
+  }
+  if (t !== null) { g.fillStyle = text; g.fillRect(x(t) - 0.75, 0, 1.5, h); }
+  if (editHover !== null) {
+    g.fillStyle = muted; g.fillRect(x(editHover), 0, 1, h);
+    const label = fmtT(editHover), size = g.measureText(label).width + 8, left = Math.min(w - size, x(editHover));
+    g.fillStyle = text; g.fillRect(left, 0, size, 15);
+    g.fillStyle = css("--panel"); g.fillText(label, left + 4, 2);
+  }
 }
 
-function toggle() { if (!cur) return; playing ? stop() : start(); }
-function seek(t) { const was = playing; stop(false); offset = Math.max(0, Math.min(t, duration)); if (was) start(); else tick(); }
+function toggle() { if (!cur) return; if (playing) return stop(); revealTime(offset); start(); }
+function seek(t) { const was = playing; stop(false); offset = Math.max(0, Math.min(t, duration)); revealTime(offset); if (was) start(); else tick(); }
 
-let lastDraw = 0;
+let lastDraw = 0, lastTick = 0;
 function tick() {
   const t = playing ? ctx.currentTime - startedAt : offset;
   if (playing && t >= duration) { stop(false); offset = 0; }
@@ -1204,6 +1348,12 @@ function tick() {
   if (time) time.textContent = `${fmt(Math.max(0, t))} / ${fmt(duration)}`;
   if (sk && document.activeElement !== sk) sk.value = Math.max(0, t);
   if (performance.now() - lastDraw > 250 || !playing) { drawTimelines(Math.max(0, t)); lastDraw = performance.now(); }
+  else if (editView) drawEditStrip(Math.max(0, t));  // zoomed in, the playhead moves visibly every frame
+  if (editView && playing) {  // turn the page when the playhead runs off it, unless it was already out of sight
+    const end = editView.t0 + editView.span;
+    if (lastTick >= editView.t0 && lastTick <= end && t > end) revealTime(t);
+  }
+  lastTick = t;
   if (playing) requestAnimationFrame(tick);
 }
 
