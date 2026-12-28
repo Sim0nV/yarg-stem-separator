@@ -161,7 +161,8 @@ function renderNav() {
   const split = allSplit.filter(e => !newBacking.includes(e));
   const flagged = split.filter(e => (e.flags || []).length), clean = split.filter(e => !(e.flags || []).length);
   const committed = by("committed"), skipped = by("skipped"), failed = by("failed"), pending = by("pending");
-  const ownStems = by("stems");
+  const opened = by("stems"), ownDone = opened.filter(e => e.vocals_added && !draftFor(e.source));
+  const ownStems = opened.filter(e => !ownDone.includes(e));
   const benches = lib.songs.filter(s => s.kind === "bench");
   const backingStaged = backingQueue();
   const vocalsTodo = committed.filter(e => (e.needs_vocals && !e.instrumental) || draftFor(e.source));
@@ -190,8 +191,7 @@ function renderNav() {
     section("Ready to review", clean.length, songButtons(clean)) +
     section("Committed: vocals to chart", vocalsTodo.length, simple(vocalsTodo, e => draftFor(e.source)
       ? "♪ vocals charted, waiting for you to commit" : `<span class="warn">♪ has vocals.ogg, no vocal part</span>`)) +
-    section("Opened folders: vocals to chart", ownStems.length, simple(ownStems, e => e.vocals_added ? "♪ vocals charted"
-      : draftFor(e.source) ? "♪ vocals charted, waiting for you to commit"
+    section("Opened folders: vocals to chart", ownStems.length, simple(ownStems, e => draftFor(e.source) ? "♪ vocals charted, waiting for you to commit"
       : e.revocal ? "♪ chart has vocals, can chart again" : `<span class="warn">♪ has vocals.ogg, no vocal part</span>`)) +
     section("Backing vocals to review", backingStaged.length, backingStaged.map(b => navButton(`folder:${b.folder}`, backingName(b),
       (b.again ? "↺ committed before · " : b.kind === "split" ? "new song · " : "") + ((b.edits || []).length ? `✎ ${b.edits.length} edit${b.edits.length === 1 ? "" : "s"}`
@@ -199,6 +199,7 @@ function renderNav() {
       (b.kind === "split" ? songButtons([{ ...lib.state[b.source], source: b.source }], b.folder) : "")).join("")) +
     section("Failed", failed.length, simple(failed, e => `<span class="warn">${esc(e.error || "")}</span>`)) +
     section("Committed", committed.length, simple(committed, e => esc(e.variant || "") + backingNote(e)), false) +
+    section("Opened folders: done", ownDone.length, simple(ownDone, () => "♪ vocals charted"), false) +
     section("Skipped", skipped.length, simple(skipped, () => ""), false) +
     section("Waiting to split", pending.length, pending.map(e => `<div class="plain">${esc(e.name)}</div>`).join(""), false) +
     section("Accuracy tests", benches.length, benches.map(b => navButton(`folder:${b.folder}`, `🧪 ${b.song}`, kept(b))).join(""), false) +
@@ -312,8 +313,9 @@ function renderEntry(source, e) {
     failed: `<p class="warn">Splitting failed: ${esc(e.error || "")}</p><button class="btn" id="act">Retry on the next queue run</button>`,
     pending: `<p>Waiting to be split. Run the queue command to process it.</p>`,
     stems: `<p>This song came with its own stems; they're left exactly as they are. Only its chart gets the vocals.</p>
-      ${e.vocals_added ? "" : `<button class="btn" id="act">Remove from this list</button>
-      <p class="note">Removes it from the list on the left (and any vocal chart staged for it). The song folder isn't touched.</p>`}`,
+      <button class="btn" id="act">Remove from this list</button>
+      <p class="note">Removes it from the list on the left (and any vocal chart waiting to be committed).
+        ${e.vocals_added ? "The song keeps its charted vocals; open it again to change them or take them out." : "The song folder isn't touched."}</p>`,
   };
   $("#main").innerHTML = `<h2>${esc(e.name)}</h2><div class="meta">${esc(source)}</div><div class="card">${actions[e.status] || ""}
     <div class="status-msg" id="msg"></div></div>${["committed", "stems"].includes(e.status) ? committedChartCard(source, e) + committedVocalsCard(source, e) : ""}${e.status === "committed" ? backingCard(e, source) : ""}`;
@@ -333,6 +335,8 @@ function renderEntry(source, e) {
   if (!act) return;
   act.onclick = async () => {
     if (e.status === "committed" && !confirm(`Undo the commit for "${e.name}"?`)) return;
+    if (e.status === "stems" && e.vocals_added && !confirm(`Remove "${e.name}" from the list? The song keeps its charted vocals, but ` +
+      `the lyrics you pasted here are forgotten${draftFor(source) ? ", and the new vocal chart waiting to be committed is discarded" : ""}.`)) return;
     act.disabled = true;
     try {
       await api({ committed: "undo", stems: "forget" }[e.status] || "requeue", { source });
