@@ -18,6 +18,7 @@ import configparser
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -124,6 +125,45 @@ def charted_from_ini(song_dir):
         if values:
             result[stem] = any(v >= 0 for v in values)
     return result
+
+
+# Guitar Hero games without vocals (as song.ini icons or sources): their songs may be split.
+NO_VOCALS_GAMES = re.compile(r"^(gh3|gha|ghiii)|guitar hero (3|iii)|aerosmith", re.I)
+
+
+def official_charter(charter, has_vocals, game=""):
+    """"Harmonix" or "Neversoft" when a chart is credited to them and came from a game with vocals, else None.
+
+    Those songs come with real separate tracks, so a copy without them is never split here. Neversoft
+    also made Guitar Hero games without vocals (III, Aerosmith): those may be split.
+    has_vocals: function telling whether the song has a vocal part; asked when the game isn't named."""
+    charter = re.sub(r"<[^>]*>", "", str(charter or ""))  # color tags
+    if re.search(r"\b(harmonix|hmx)\b", charter, re.I):
+        return "Harmonix"
+    if re.search(r"\bneversoft\b", charter, re.I) and not NO_VOCALS_GAMES.search(game):
+        return "Neversoft" if re.match(r"gh|bh|bandhero", game, re.I) or has_vocals() else None
+    return None
+
+
+def official_chart(song_dir):
+    """official_charter() for a song folder, from its song.ini (and its chart, if that doesn't settle it)."""
+    song_dir = Path(song_dir)
+    for name in ("song.ini.orig", "song.ini"):
+        if not (song_dir / name).is_file():
+            continue
+        text = (song_dir / name).read_text(encoding="utf-8-sig", errors="replace")
+
+        def tags(*keys):
+            return [v.strip() for v in re.findall(rf"^[ \t]*(?:{'|'.join(keys)})[ \t]*=(.*)$", text, re.M | re.I)]
+
+        def has_vocals():  # a notes.chart can't hold a vocal part, but song.ini may still rate one
+            return charted_from_ini(song_dir)["vocals"] or charted_instruments(song_dir).get("vocals")
+
+        found = official_charter(", ".join(tags("charter", "frets")), has_vocals,
+                                 next((v for v in tags("icon", "source") if v), ""))
+        if found:
+            return found
+    return None
 
 
 CHART_NAMES = ("notes.mid", "notes.chart")
@@ -501,6 +541,9 @@ def split_song(song_dir, model=DEFAULT_MODEL, staging=STAGING_DIR, source=None, 
     songs extracted from a CON). extra: additional manifest fields (e.g. "con")."""
     song_dir, staging = Path(song_dir).resolve(), Path(staging)
     source = str(source or song_dir)
+    official = official_chart(song_dir)
+    if official:
+        raise ValueError(f"charted by {official}: not split")
     src = song_audio(song_dir)
     if src is None:
         raise ValueError(f"no song audio ({', '.join('song' + e for e in SONG_EXTS)}) in {song_dir}")

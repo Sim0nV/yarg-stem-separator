@@ -146,6 +146,14 @@ have). For AMD cards, the ROCm driver must already be installed (AMD supports Ub
   the original song audio (and chart, if vocals were added) is restored. After committing,
   rescan songs in YARG.
 
+### Songs charted by Harmonix or Neversoft
+
+These are never split, and neither are their backing vocals: they come with real separate
+tracks. Harmonix songs are known by their charter credit, or for CONs by the Rock Band game they came
+from. Neversoft songs are known by their charter credit, only from games with vocals: songs from
+Guitar Hero III and Aerosmith can still be split. If the credit is there but the game isn't
+named (the `icon` or `source` in song.ini), it goes by whether the song has a vocal part.
+
 ### Backing vocals in new songs
 
 With *Check new songs for backing vocals* on (default), each newly split song's vocals are

@@ -17,6 +17,8 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
+import stemsplit
+
 CON_MAGIC = (b"CON ", b"LIVE")
 UNENCRYPTED_MOGG = 0x0A
 
@@ -237,7 +239,12 @@ def inspect(path):
         return {"status": "pack" if len(songs) > 1 else "unsupported",
                 "reason": f"contains {len(songs)} songs" if songs else "no songs in songs.dta"}
     song = songs[0]
-    info = {"name": str(first(song, "name", "")), "artist": str(first(song, "artist", "")), "id": str(song[0])}
+    info = {"name": str(first(song, "name", "")), "artist": str(first(song, "artist", "")), "id": str(song[0]),
+            "charter": _charter(song, text)}
+    vocals = _tier({str(r[0]): r[1] for r in find(song, "rank") or [] if isinstance(r, list) and len(r) > 1}, "vocals")
+    official = stemsplit.official_charter(info["charter"], lambda: vocals >= 0)
+    if official:
+        return {**info, "status": "official", "reason": f"charted by {official}"}
     song_node = find(song, "song") or []
     base = str(first(song_node, "name", ""))
     mogg_path = base + ".mogg"
@@ -271,6 +278,17 @@ def inspect(path):
 
 # ---------------------------------------------------------------- conversion
 
+OFFICIAL_ORIGIN = re.compile(r"rb\d|rb_|greenday|lego|beatles|tbrb", re.I)  # custom songs have ugc or ugc_plus
+
+
+def _charter(song, raw_text):
+    """Who charted a song. Harmonix's own songs name no author; they're known by the game they came from."""
+    author = re.search(r";\s*Song authored by\s*(.+)", raw_text)
+    author = first(song, "author") or (author.group(1).strip() if author else None)
+    origin = str(first(song, "game_origin", "") or "")
+    return author or ("Harmonix" if OFFICIAL_ORIGIN.match(origin) else None)
+
+
 def _tier(ranks, part):
     r = ranks.get(part, 0)
     return -1 if not r else sum(r >= t for t in RANK_TIERS[part])
@@ -283,12 +301,11 @@ def song_ini(song, raw_text):
             ranks[str(item[0])] = int(item[1])
     song_node = find(song, "song") or []
     preview = find(song, "preview") or []
-    author = re.search(r";\s*Song authored by\s*(.+)", raw_text)
     vocal_parts = first(song_node, "vocal_parts", 1)
     ini = {
         "name": first(song, "name"), "artist": first(song, "artist"), "album": first(song, "album_name"),
         "track": first(song, "album_track_number"), "year": first(song, "year_released"),
-        "genre": first(song, "genre"), "charter": first(song, "author") or (author.group(1).strip() if author else None),
+        "genre": first(song, "genre"), "charter": _charter(song, raw_text),
         "song_length": first(song, "song_length"),
         "preview_start_time": preview[0] if preview else None, "preview_end_time": preview[1] if len(preview) > 1 else None,
         "vocal_gender": first(song, "vocal_gender"), "pro_drums": "True", "five_lane_drums": "False",
