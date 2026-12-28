@@ -291,7 +291,8 @@ it is for drums, the sung pitch for vocals.
   or press 1–9 while it plays. Each difficulty can be edited, and Hard, Medium and Easy can be
   made again from Expert. Drag over bars to set overdrive and fills.
 - **Vocals:** drag notes to another pitch or time and their ends to change the length; split and join
-  notes; type a lyric on any note; split, join and add overdrive to phrases.
+  notes; type a lyric on any note; split, join and add overdrive to phrases. **Spoken** (**U**) marks the
+  selected notes as rap, talking or shouting, scored without pitch; press it again to make them sung.
 - **Lyrics out of sync?** **Time phrase from the singing** lines the selected phrases up with the vocal
   track again, **Tap in syllables** lets you press T on each one as it plays, and **Line up with the
   audio** moves the selection, everything after a point, or the whole part by milliseconds.
