@@ -448,7 +448,7 @@ def _restage(staged, m, charted, chart_dir, extra):
     stems = {p.stem: stemsplit.fit_length(stemsplit.read_audio(p)[0], len(mix), mix.shape[1])
              for p in (staged / "raw").glob("*.ogg")}
     files, report = stemsplit.assemble(mix, sr, stems, charted, stemsplit.chart_spans(chart_dir))
-    keep = ("model", "seconds", "song", "source", "kind", "song_file", "original_file", "con", "chart_source")
+    keep = ("model", "seconds", "song", "source", "kind", "song_file", "original_file", "con", "sng", "chart_source")
     report.update({k: m[k] for k in keep if k in m}, charted=charted, chart_dir=str(chart_dir), **extra)
     for p in staged.glob("*.ogg"):
         if p.name != original.name:
@@ -506,7 +506,7 @@ def remove_vocals(staged):
 
 
 def stage_committed(song_dir, staged, lyrics, source=None, original=None, log=print, credit=None):
-    """Chart vocals for a song committed earlier, from the vocals.ogg in its folder.
+    """Chart vocals for a song committed earlier (or one that came with its own stems), from its vocals track.
 
     Stages the new chart (manifest kind "vocals") with copies of the song's tracks to listen
     to; library.commit_vocals() writes the chart into the song folder. original: the backup
@@ -515,21 +515,32 @@ def stage_committed(song_dir, staged, lyrics, source=None, original=None, log=pr
     if not ok:
         raise ValueError(why)
     song_dir, staged = Path(song_dir), Path(staged)
-    if not (song_dir / "vocals.ogg").exists():
+    # Each review track and the song's audio files it's made of: songs that came with their own
+    # stems may split drums into drums_1..4 and have a crowd track, which are mixed for listening.
+    groups = {yarg: [yarg] for yarg, _, _ in stemsplit.STEM_MAP.values()}
+    groups["drums"] += [f"drums_{i}" for i in range(1, 5)]
+    groups["song"] = ["song", "crowd"]
+    found = {p.stem.lower(): p for p in song_dir.iterdir()
+             if p.is_file() and p.suffix.lower() in stemsplit.AUDIO_EXTS and p.stem.lower() != "original"}
+    tracks = {n: [found[f] for f in files if f in found] for n, files in groups.items()}
+    tracks = {n: ps for n, ps in tracks.items() if ps}
+    vocal_path = found.get("vocals")  # vocals.ogg, or e.g. vocals.opus in a .sng
+    if vocal_path is None:
         raise ValueError("this song has no vocals.ogg to chart the vocals from")
-    names = {yarg for yarg, _, _ in stemsplit.STEM_MAP.values()} | {"song"}
-    tracks = {p.stem: p for p in sorted(song_dir.glob("*.ogg")) if p.stem in names}
     if staged.exists():
         shutil.rmtree(staged)
     staged.mkdir(parents=True)
     try:
-        audio, sr = stemsplit.read_audio(song_dir / "vocals.ogg")
+        audio, sr = stemsplit.read_audio(vocal_path)
         report = chart(audio, sr, lyrics, song_dir, staged / CHART_DIR, log, credit)
         report["source_sha1"] = _sha1(song_dir / report["source_file"])
         log("preparing the review")
-        data = {n: stemsplit.read_audio(p)[0] for n, p in tracks.items()}
-        frames, channels = max(len(x) for x in data.values()), max(x.shape[1] for x in data.values())
-        data = {n: stemsplit.fit_length(x, frames, channels) for n, x in data.items()}
+        parts = {p: stemsplit.read_audio(p) for ps in tracks.values() for p in ps}
+        frames, channels = max(len(x) for x, _ in parts.values()), max(x.shape[1] for x, _ in parts.values())
+        for p, (x, rate) in parts.items():
+            if rate != sr:
+                raise ValueError(f"{p.name} has a different sample rate from {vocal_path.name} ({rate} vs {sr} Hz)")
+        data = {n: sum(stemsplit.fit_length(parts[p][0], frames, channels) for p in ps) for n, ps in tracks.items()}
         mix = sum(data.values())
         mix_db = stemsplit.rms_db(mix)
         spans = stemsplit.chart_spans(staged / CHART_DIR)
@@ -542,8 +553,14 @@ def stage_committed(song_dir, staged, lyrics, source=None, original=None, log=pr
             if stem in spans:
                 stems[stem]["chart_coverage"] = stemsplit.coverage(stemsplit.activity(data[yarg], mix, sr), spans[stem])
         stems["other"] = {"file": "song", "kept": True, "reason": "the song's own song.ogg"}
-        for p in tracks.values():
-            shutil.copy2(p, staged / p.name)
+        for n, ps in tracks.items():
+            if len(ps) > 1:
+                (stems["other"] if n == "song" else stems[next(s for s, v in stemsplit.STEM_MAP.items() if v[0] == n)]
+                 )["reason"] = f"{' + '.join(p.name for p in ps)}, mixed for listening"
+            if len(ps) == 1 and ps[0].name == f"{n}.ogg":
+                shutil.copy2(ps[0], staged / f"{n}.ogg")
+            else:  # several files, or not .ogg: the review page plays <track>.ogg
+                stemsplit.write_ogg(staged / f"{n}.ogg", data[n], sr)
         if original and Path(original).exists():
             original_file = "original" + Path(Path(original).stem).suffix  # song.opus.orig -> original.opus
             shutil.copy2(original, staged / original_file)

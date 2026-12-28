@@ -141,6 +141,27 @@ def lyrics_text(chart):
     return "\n".join(line for line in lines if line.strip())
 
 
+def midi_lyrics_text(mid):
+    """Lyrics of a notes.mid's vocal track (lyric or text events, lines from its phrase markers), or "".
+
+    For charts that have the words but no vocal notes. HARM1 is used if PART VOCALS has none."""
+    for name in ("PART VOCALS", "HARM1"):
+        track = next((t for t in mid.tracks if t.name.strip().upper() == name), None)
+        if track is None:
+            continue
+        events, tick = [], 0
+        for m in track:
+            tick += m.time
+            if m.type == "note_on" and m.velocity and m.note in (105, 106):
+                events.append((tick, 0, "phrase_start"))
+            elif m.type in ("lyrics", "text") and m.text.strip() and not m.text.lstrip().startswith("["):
+                events.append((tick, 1, "lyric " + m.text.strip()))
+        if any(e[2].startswith("lyric ") for e in events):
+            events.sort(key=lambda e: e[:2])
+            return lyrics_text(type("Lyrics", (), {"events": [(t, text) for t, _, text in events]})())
+    return ""
+
+
 # ---------------------------------------------------------------- conversion
 
 def _latin1(text):

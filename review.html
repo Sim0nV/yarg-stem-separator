@@ -94,7 +94,7 @@
 </head>
 <body>
 <div class="app">
-  <nav><h1>Stem Review</h1><div class="summary" id="summary"></div><div id="charter-prompt"></div><a class="btn navtop" href="/doctor" style="display:block;text-decoration:none">🩺 Chart doctor</a><button class="btn navtop" data-key="setup">⚙ Library &amp; splitting</button><div id="songs"></div></nav>
+  <nav><h1>Stem Review</h1><div class="summary" id="summary"></div><div id="charter-prompt"></div><a class="btn navtop" href="/doctor" style="display:block;text-decoration:none">🩺 Chart doctor</a><button class="btn navtop" data-key="setup">⚙ Library &amp; splitting</button><button class="btn navtop" data-key="open">📂 Open a song folder</button><div id="songs"></div></nav>
   <main id="main"><p class="loading">Loading…</p></main>
 </div>
 <script>
@@ -146,6 +146,7 @@ function renderNav() {
   const split = by("split").filter(e => groupsFor(e.source).base);
   const flagged = split.filter(e => (e.flags || []).length), clean = split.filter(e => !(e.flags || []).length);
   const committed = by("committed"), skipped = by("skipped"), failed = by("failed"), pending = by("pending");
+  const ownStems = by("stems");
   const benches = lib.songs.filter(s => s.kind === "bench");
   const vocalsTodo = committed.filter(e => (e.needs_vocals && !e.instrumental) || draftFor(e.source));
   reviewOrder = [...flagged, ...clean].map(e => `song:${e.source}`);
@@ -171,6 +172,8 @@ function renderNav() {
     section("Ready to review", clean.length, songButtons(clean)) +
     section("Committed, no vocals charted", vocalsTodo.length, simple(vocalsTodo, e => draftFor(e.source)
       ? "♪ vocals charted, waiting for you to commit" : `<span class="warn">♪ has vocals.ogg, no vocal part</span>`)) +
+    section("Opened folders: vocals to chart", ownStems.length, simple(ownStems, e => e.vocals_added ? "♪ vocals charted"
+      : draftFor(e.source) ? "♪ vocals charted, waiting for you to commit" : `<span class="warn">♪ has vocals.ogg, no vocal part</span>`)) +
     section("Failed", failed.length, simple(failed, e => `<span class="warn">${esc(e.error || "")}</span>`)) +
     section("Committed", committed.length, simple(committed, e => esc(e.variant || "")), false) +
     section("Skipped", skipped.length, simple(skipped, () => ""), false) +
@@ -218,6 +221,11 @@ function selectByKey(key) {
     document.querySelectorAll("nav button[data-key]").forEach(b => b.classList.toggle("active", b.dataset.key === key));
     return renderSetup();
   }
+  if (key === "open") {
+    stop(); cur = null; curKey = key;
+    document.querySelectorAll("nav button[data-key]").forEach(b => b.classList.toggle("active", b.dataset.key === key));
+    return renderOpen();
+  }
   if (!key) { stop(); curKey = null; cur = null; $("#main").innerHTML = `<p class="loading">Pick a song on the left.</p>`; return renderNav(); }
   curKey = key;
   document.querySelectorAll("nav button[data-key]").forEach(b => b.classList.toggle("active", b.dataset.key === key));
@@ -231,7 +239,7 @@ function selectByKey(key) {
     const { base } = groupsFor(source);
     return base ? loadStaged(base) : selectByKey(null);
   }
-  const draft = entry.status === "committed" && draftFor(source);
+  const draft = ["committed", "stems"].includes(entry.status) && draftFor(source);
   if (draft) return loadStaged(draft);
   stop(); cur = null;
   renderEntry(source, entry);
@@ -252,24 +260,27 @@ function renderEntry(source, e) {
       <button class="btn danger" id="act">Undo commit</button>
       <p class="note">Undo moves the CON file back where it was, removes the files the conversion created, and puts the song back in the queue to be split again.</p>`
       : `<p>Committed <b>${esc(e.variant || "")}</b> on ${esc((e.updated || "").replace("T", " "))}. Added:
-      <code>${esc((e.files || []).join(", "))}</code>; the original song audio is kept as a <code>.orig</code> backup.</p>
+      <code>${esc((e.files || []).join(", "))}</code>; the original song audio is kept as a <code>.orig</code> backup${e.kind === "sng" ? " inside the .sng" : ""}.</p>
       <button class="btn danger" id="act">Undo commit</button>
       <p class="note">Undo deletes the added stem files, restores the original song audio, and puts the song back in the queue to be split again.</p>`,
     skipped: `<p>Skipped. The song folder was not changed.</p><button class="btn" id="act">Un-skip (split again on the next queue run)</button>`,
     failed: `<p class="warn">Splitting failed: ${esc(e.error || "")}</p><button class="btn" id="act">Retry on the next queue run</button>`,
     pending: `<p>Waiting to be split. Run the queue command to process it.</p>`,
+    stems: `<p>This song came with its own stems; they're left exactly as they are. Only its chart gets the vocals.</p>
+      ${e.vocals_added ? "" : `<button class="btn" id="act">Remove from this list</button>
+      <p class="note">Removes it from the list on the left (and any vocal chart staged for it). The song folder isn't touched.</p>`}`,
   };
   $("#main").innerHTML = `<h2>${esc(e.name)}</h2><div class="meta">${esc(source)}</div><div class="card">${actions[e.status] || ""}
-    <div class="status-msg" id="msg"></div></div>${e.status === "committed" ? committedVocalsCard(source, e) : ""}`;
-  if (e.status === "committed") wireVocals({ source, kind: "committed" });
+    <div class="status-msg" id="msg"></div></div>${["committed", "stems"].includes(e.status) ? committedVocalsCard(source, e) : ""}`;
+  if (["committed", "stems"].includes(e.status)) wireVocals({ source, kind: "committed" });
   const act = $("#act");
   if (!act) return;
   act.onclick = async () => {
     if (e.status === "committed" && !confirm(`Undo the commit for "${e.name}"?`)) return;
     act.disabled = true;
     try {
-      await api(e.status === "committed" ? "undo" : "requeue", { source });
-      await refresh(`song:${source}`);
+      await api({ committed: "undo", stems: "forget" }[e.status] || "requeue", { source });
+      await refresh(e.status === "stems" ? "open" : `song:${source}`);
     } catch (err) { $("#msg").textContent = err.message; $("#msg").className = "status-msg err"; act.disabled = false; }
   };
 }
@@ -322,8 +333,8 @@ function decideCard(s, added, songFolder) {
     return `<div class="card">
       <h3>Decide</h3>
       <div class="row"><button class="btn primary" id="commit">Commit the vocal chart</button><button class="btn" id="skip">Discard</button></div>
-      <p class="note">Commit ${chartNote} in <b>${esc(songFolder)}</b>. The audio files aren't touched.
-        You can take the vocals back out later, and undoing the song's whole commit removes them too.</p>
+      <p class="note">Commit ${chartNote} in <b>${esc(songFolder)}</b>${/\.sng$/i.test(songFolder) ? " (the .sng is rewritten with the changes; the originals are kept inside it, so it can be undone)" : ""}. The audio files aren't touched.
+        You can take the vocals back out later${lib.state[s.source]?.status === "stems" ? "" : ", and undoing the song's whole commit removes them too"}.</p>
       <div class="status-msg" id="decide-msg"></div>
     </div>`;
   }
@@ -335,7 +346,7 @@ function decideCard(s, added, songFolder) {
           con-backups folder, so YARG doesn't list the song twice. You can undo it later. Skip leaves the CON file untouched.</p>`
         : `<p class="note">Commit adds ${esc(added.join(", "))} to <b>${esc(songFolder)}</b> and replaces ${esc(s.song_file || "song.ogg")}, keeping the original as
           ${esc(s.song_file || "song.ogg")}.orig${vc ? `. It also ${chartNote}` : ""}.
-          You can undo it later. Skip leaves the song folder untouched. Either way, staged files for this song are cleared.</p>`}
+          ${/\.sng$/i.test(songFolder) ? "The .sng is rewritten with these changes, and the originals are kept inside it. " : ""}You can undo it later. Skip leaves the song folder untouched. Either way, staged files for this song are cleared.</p>`}
         <div class="status-msg" id="decide-msg"></div>
       </div>`;
 }
@@ -362,11 +373,11 @@ function render() {
   const flags = s.flags || [];
   const fillable = FILL_ORDER.filter(st => s.charted && s.charted[st] && s.raw.includes("other"));
   const added = s.files.filter(f => !["original", "song"].includes(f));
-  const songFolder = (s.song_dir || s.source || "").split(/[\\/]/).pop();
+  const songFolder = (/\.sng$/i.test(s.source || "") ? s.source : (s.song_dir || s.source || "")).split(/[\\/]/).pop();
 
   $("#main").innerHTML = `
     <h2>${esc(s.song)}</h2>
-    <div class="meta">${isDraft ? "Committed earlier · vocals charted from its vocals.ogg, waiting for you to commit the chart"
+    <div class="meta">${isDraft ? `${lib.state[s.source]?.status === "stems" ? "Has its own stems" : "Committed earlier"} · vocals charted from its vocals.ogg, waiting for you to commit the chart`
       : `${esc(s.model)} · split in ${s.seconds}s${isBench ? " · accuracy test: mix of the song's real stems" : ""}`}</div>
     ${flags.length ? `<div class="card flags"><b>Worth a closer listen</b><ul>${flags.map(f => `<li>${esc(f)}</li>`).join("")}</ul>
       <div class="note">Try a variant below: “fill from other” gives an instrument the model's unclassified audio while it is charted.</div></div>` : ""}
@@ -443,7 +454,8 @@ const CHART_NOTE = "A notes.chart can't hold sung vocals, so the song gets a not
 function committedVocalsCard(source, e) {
   if (e.vocals_added) {
     return `<div class="card vocals"><b>Vocals charted from your lyrics</b>
-      <p style="margin:4px 0 8px">Added after the song was committed. The song's own chart files are kept as <code>.orig</code>.</p>
+      <p style="margin:4px 0 8px">${e.status === "stems" ? "Charted from the song's own vocals.ogg; its audio files weren't changed."
+        : "Added after the song was committed."} The song's own chart files are kept as <code>.orig</code>.</p>
       <button class="btn danger" id="vocals-undo">Remove the charted vocals</button><div class="status-msg" id="vocals-msg"></div></div>`;
   }
   if (!e.needs_vocals) return "";
@@ -453,7 +465,8 @@ function committedVocalsCard(source, e) {
   }
   const isChart = (e.vocals_checked || [])[0] === "notes.chart";
   return `<div class="card vocals flags"><b>No vocals are charted for this song</b>
-    <p style="margin:4px 0 8px">It was split before its chart could be read, so it has a vocals.ogg but no vocal part.
+    <p style="margin:4px 0 8px">${e.status === "stems" ? "It came with its own stems, including a vocals.ogg, but its chart has no vocal part."
+      : "It was split before its chart could be read, so it has a vocals.ogg but no vocal part."}
       Paste the lyrics and the vocals are charted from vocals.ogg; you can listen and check them before anything in the song folder changes.
       ${isChart ? CHART_NOTE : ""}</p>
     ${lib.vocals?.ok ? "" : `<p class="note warn">${esc(lib.vocals?.why || "Vocal charting isn't available on this setup.")}</p>`}
@@ -807,31 +820,96 @@ async function renderSetup() {
   if (setup.queue.running) pollQueue();
 }
 
+// ------------------------------------------------------------------ one song folder, opened on its own
+let openPath = null;
+async function renderOpen(info = null) {
+  if (curKey !== "open") return;
+  const st = setup?.settings || (await (await fetch("/api/settings")).json()).settings;
+  if (openPath === null) { try { openPath = localStorage.getItem("open-path") || ""; } catch { openPath = ""; } }
+  const button = { split: `<button class="btn primary" id="open-go">Split this song now</button>`,
+    vocals: `<button class="btn primary" id="open-go">Chart its vocals…</button>`,
+    open: `<button class="btn primary" id="open-go">Go to this song</button>` }[info?.action] || "";
+  $("#main").innerHTML = `
+    <h2>Open a song folder</h2>
+    <div class="meta">For one song, wherever it is (a song folder or a .sng file): it's split if it hasn't been, or, if it came with
+      its own stems including a vocals track but has no vocal part, its vocals can be charted from that track without changing its stems.</div>
+    <div class="card">
+      <div class="row"><input type="text" id="open-input" placeholder="Paste a song folder or .sng path" value="${esc(info?.source || "")}">
+        <button class="btn" id="open-check">Open</button><button class="btn" id="open-browse">Browse…</button></div>
+      <div id="browser"></div>
+      <div class="status-msg" id="open-msg"></div>
+    </div>
+    ${info ? `<div class="card ${info.action === "none" ? "" : "flags"}">
+      <b>${esc(info.name)}</b>
+      <p style="margin:4px 0 8px">${esc(info.message)}</p>
+      ${info.action === "split" ? `<p class="note">Takes about ${fmtMinutes(setup?.device?.minutes_per_song || 0.75)}; then it's waiting
+        for you under “Ready to review”, like a song from the queue. Nothing in the song folder changes until you commit.</p>` : ""}
+      ${info.action === "vocals" && !lib.vocals?.ok ? `<p class="note warn">${esc(lib.vocals?.why || "Vocal charting isn't available on this setup.")}</p>` : ""}
+      <div class="row">${button}</div>
+      <div class="status-msg" id="go-msg"></div></div>` : ""}`;
+  const msg = (id, text, err) => { const m = $(id); if (m) { m.textContent = text; m.className = `status-msg${err ? " err" : ""}`; } };
+  const check = async path => {
+    if (!path) return msg("#open-msg", "Choose a song folder first.", true);
+    msg("#open-msg", "Looking at the folder…");
+    try {
+      const r = await api("folder/inspect", { path });
+      try { localStorage.setItem("open-path", r.source.replace(/[\\/][^\\/]*$/, "")); } catch {}
+      openPath = null;
+      await refresh();
+      if (curKey === "open") renderOpen(r);
+    } catch (err) { msg("#open-msg", err.message, true); }
+  };
+  $("#open-check").onclick = () => check($("#open-input").value.trim());
+  $("#open-input").onkeydown = e => { if (e.key === "Enter") check(e.target.value.trim()); };
+  $("#open-browse").onclick = () => showBrowser($("#open-input").value.trim() || openPath || st.roots?.[0] || "", check, true);
+  const go = $("#open-go");
+  if (!go) return;
+  if (info.action === "vocals" && !lib.vocals?.ok) go.disabled = true;
+  go.onclick = async () => {
+    if (info.action !== "split") {
+      selectByKey(`song:${info.source}`);
+      if (info.action === "vocals") $("#lyrics-show")?.click();  // straight to the lyrics box
+      return;
+    }
+    go.disabled = true;
+    msg("#go-msg", "Splitting…");
+    try {
+      const { job } = await api("folder/split", { path: info.source });
+      await waitJob(job, () => {});
+      await refresh(curKey === "open" ? `song:${info.source}` : undefined);
+    } catch (err) { msg("#go-msg", err.message, true); go.disabled = false; }
+  };
+}
+
 function fmtMinutes(m) {
   m = Math.max(1, Math.round(m));
   return m < 90 ? `${m} min` : `${Math.round(m / 6) / 10} hours`;
 }
 
-async function showBrowser(path, onPick) {
+async function showBrowser(path, onPick, pickSong = false) {
   const box = $("#browser");
   if (!box) return;
   try {
     const d = await api("dirs", { path });
-    browserPath = d.path;
+    if (pickSong) openPath = d.path; else browserPath = d.path;
     box.innerHTML = `<div class="browser">
-      <div class="path">${d.path ? esc(d.path) : "This PC"}${d.is_song ? " · this looks like a single song folder; pick the folder above it" : ""}</div>
+      <div class="path">${d.path ? esc(d.path) : "This PC"}${!d.is_song ? "" : pickSong ? " · this looks like a song folder"
+        : " · this looks like a single song folder; pick the folder above it"}</div>
       <div class="list">
         ${d.path ? `<button data-dir="${esc(d.parent)}">⬆ Up</button>` : ""}
-        ${d.dirs.map(x => `<button data-dir="${esc(x.path)}">📁 ${esc(x.name)}</button>`).join("") || `<div class="note" style="padding:6px 10px">No subfolders</div>`}
+        ${d.dirs.map(x => `<button data-dir="${esc(x.path)}">📁 ${esc(x.name)}</button>`).join("")}
+        ${pickSong ? (d.sngs || []).map(x => `<button data-sng="${esc(x.path)}">🎵 ${esc(x.name)}</button>`).join("") : ""}
+        ${d.dirs.length || (pickSong && (d.sngs || []).length) ? "" : `<div class="note" style="padding:6px 10px">No subfolders</div>`}
       </div>
-      <div class="row">${d.path ? `<button class="btn primary small" id="use-dir">Use this folder</button>` : ""}
+      <div class="row">${d.path ? `<button class="btn primary small" id="use-dir">${pickSong ? "Open this song folder" : "Use this folder"}</button>` : ""}
         <button class="btn small" id="close-browser">Cancel</button></div></div>`;
-    box.querySelectorAll("[data-dir]").forEach(b => b.onclick = () => showBrowser(b.dataset.dir, onPick));
+    box.querySelectorAll("[data-dir]").forEach(b => b.onclick = () => showBrowser(b.dataset.dir, onPick, pickSong));
+    box.querySelectorAll("[data-sng]").forEach(b => b.onclick = () => onPick(b.dataset.sng));
     const use = $("#use-dir"); if (use) use.onclick = () => onPick(d.path);
     $("#close-browser").onclick = () => { box.innerHTML = ""; };
   } catch (err) {
     box.innerHTML = `<div class="status-msg err">${esc(err.message)}</div>`;
-    if (path) setTimeout(() => showBrowser("", onPick), 1200);
+    if (path) setTimeout(() => showBrowser("", onPick, pickSong), 1200);
   }
 }
 
