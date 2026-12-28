@@ -1,6 +1,10 @@
 # yarg-stem-separator
 
-[![Linux smoke test](https://github.com/sidasta/yarg-stem-separator/actions/workflows/linux-smoke-test.yml/badge.svg)](https://github.com/sidasta/yarg-stem-separator/actions/workflows/linux-smoke-test.yml)
+> **This is a personal, modified fork** of
+> [sidasta/yarg-stem-separator](https://github.com/sidasta/yarg-stem-separator), which is where the
+> original program comes from. I changed it for my own use and have run many of my own songs through it.
+> It isn't an official version, so problems you find here may not exist in the original. See
+> [what's different](#changes-from-the-original).
 
 Splits single-file YARG / Clone Hero songs (`song.ogg`, `.opus`, `.mp3` or `.wav`) into instrument stems
 (`vocals`, `guitar`, `rhythm` (bass), `drums`, `keys`) with the BS-Roformer-SW model,
@@ -45,6 +49,28 @@ See [Songs with no vocals charted](#songs-with-no-vocals-charted). This also wor
   CONs that already have separate tracks are skipped and listed on the page with the
   reason, so you can see which ones need handling elsewhere.
 
+## Changes from the original
+
+This fork starts from the original's v0.5.1. Each change is described in its own
+[pull request](https://github.com/Sim0nV/yarg-stem-separator/pulls?q=is%3Apr) in this fork, and `main` has all of them.
+
+**Finding and opening songs**
+- [Open any one song folder](#opening-one-song-folder), including `.sng` files, to split it or chart its vocals.
+- The library scan also finds `.sng` packages and [extracted CON folders](#con-packages).
+- Songs already committed can be split again, or have their vocals charted again.
+- [Songs charted by Harmonix or Neversoft](#songs-charted-by-harmonix-or-neversoft) are never split.
+
+**Lead and backing vocals**
+- Backing vocals can be moved from `vocals.ogg` into `song.ogg`, so they keep playing when the singer misses.
+- [New songs](#backing-vocals-in-new-songs) are checked for backing vocals automatically, and committed songs can be too.
+- Which parts are lead or backing can be edited on two zoomable lanes before committing.
+
+**Charting**
+- [Automatic pro drum charts](#songs-with-no-drums-charted) for songs with none.
+- A [chart editor](#chart-editor-drums-vocals-and-lyrics) for drums, vocals and lyrics, with spoken notes and a
+  list of places worth checking.
+- Lyrics are lined up with a more accurate (English-only) model, and the pitch follows the lead singer.
+
 ## CON packages
 
 The scan recognises CON files by their header (any file name), and extracted CONs: a
@@ -66,7 +92,7 @@ Difficulties in `song.ini` are mapped from the CON's Rock Band difficulty rating
 
 ## Quick start
 
-1. **Download:** [click here to download the latest version as a ZIP](https://github.com/sidasta/yarg-stem-separator/archive/refs/heads/main.zip)
+1. **Download:** [click here to download the latest version as a ZIP](https://github.com/Sim0nV/yarg-stem-separator/archive/refs/heads/main.zip)
    (or, on this page, click the green **Code** button, then **Download ZIP**).
    Right-click the ZIP, choose **Extract All…**, and put the folder somewhere
    *outside* your YARG songs folder (e.g. `Documents`). Don't run it from inside the ZIP.
