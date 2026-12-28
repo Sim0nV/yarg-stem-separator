@@ -1991,10 +1991,11 @@ def split_folder(staging, path, model=stemsplit.DEFAULT_MODEL, auto_variants=Tru
 
 
 def forget(staging, source):
-    """Stop listing a song opened on its own (status "stems"). Its folder isn't touched."""
+    """Stop listing a song opened on its own (status "stems"). Its folder isn't touched: vocals committed to it
+    stay, with their record, so opening it again finds them."""
     entry = load_state(staging)["songs"].get(str(source), {})
-    if entry.get("status") != "stems" or entry.get("vocals_added"):
-        raise ValueError("only songs whose vocals haven't been committed can be removed from the list")
+    if entry.get("status") != "stems":
+        raise ValueError("only songs opened on their own can be removed from the list")
     _remove_staged(staging, source)
     with edit_state(staging) as state:
         state["songs"].pop(str(source), None)

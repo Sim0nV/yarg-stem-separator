@@ -318,7 +318,8 @@ it says what can be done:
   `vocals.ogg`. The stems are never changed or split again; committing writes only
   `notes.mid` and `song.ini`, keeping the originals as `.orig`, and records that in
   `stemsplit-vocals.json`, so **Remove the charted vocals** puts the folder back as it was.
-  These songs are listed under "Opened folders: vocals to chart".
+  These songs are listed under "Opened folders: vocals to chart", and under "Opened folders: done"
+  once committed. **Remove from this list** takes one off the list without changing the song.
 - **Already split and charted**: you can do either part again.
   - **Split the stems again** (songs split and committed here) splits the original audio
     (`song.ogg.orig`) again and puts it under "Ready to review". Committing the new split
