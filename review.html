@@ -149,12 +149,14 @@ function groupsFor(source) {
 function renderNav() {
   const entries = Object.entries(lib.state).map(([source, e]) => ({ source, ...e }));
   const by = st => entries.filter(e => e.status === st).sort((a, b) => a.name.localeCompare(b.name));
-  const split = by("split").filter(e => groupsFor(e.source).base);
+  const allSplit = by("split").filter(e => groupsFor(e.source).base);
+  const newBacking = allSplit.filter(e => backingVariant(e, e.source));  // reviewed with the other lead/backing splits
+  const split = allSplit.filter(e => !newBacking.includes(e));
   const flagged = split.filter(e => (e.flags || []).length), clean = split.filter(e => !(e.flags || []).length);
   const committed = by("committed"), skipped = by("skipped"), failed = by("failed"), pending = by("pending");
   const ownStems = by("stems");
   const benches = lib.songs.filter(s => s.kind === "bench");
-  const backingStaged = lib.songs.filter(s => s.kind === "backing").sort((a, b) => a.song.localeCompare(b.song));
+  const backingStaged = backingQueue();
   const vocalsTodo = committed.filter(e => (e.needs_vocals && !e.instrumental) || draftFor(e.source));
   const noVocals = committed.filter(e => e.needs_vocals && !e.instrumental).length;
   reviewOrder = [...flagged, ...clean].map(e => `song:${e.source}`);
@@ -165,12 +167,12 @@ function renderNav() {
     (noVocals ? ` · ${noVocals} committed with no vocals charted` : "") +
     (backingStaged.length ? ` · ${backingStaged.length} backing-vocal splits to review` : "");
 
-  const songButtons = list => list.map(e => {
+  const songButtons = (list, skip) => list.map(e => {  // skip: a variant that's listed already, with this song under it
     const { base, variants } = groupsFor(e.source);
     const flags = e.flags || [];
-    let html = navButton(`song:${e.source}`, e.name, (flags.length ? `<span class="warn">⚠ ${esc(flags.join("; "))}</span>` : kept(base)) +
-      (vocalsUndecided(e, base) ? ` · <span class="warn">♪ no vocals charted</span>` : ""));
-    for (const v of variants) html += navButton(`folder:${v.folder}`, `[${v.variant || v.song.slice(v.variant_of.length).trim().replace(/^\[|\]$/g, "")}]`,
+    let html = navButton(`song:${e.source}`, skip ? "[plain split]" : e.name, (flags.length ? `<span class="warn">⚠ ${esc(flags.join("; "))}</span>` : kept(base)) +
+      (vocalsUndecided(e, base) ? ` · <span class="warn">♪ no vocals charted</span>` : ""), skip ? "variant" : "");
+    for (const v of variants) if (v.folder !== skip) html += navButton(`folder:${v.folder}`, `[${v.variant || v.song.slice(v.variant_of.length).trim().replace(/^\[|\]$/g, "")}]`,
       (v.flags || []).length ? `<span class="warn">⚠ ${v.flags.length} flag${v.flags.length > 1 ? "s" : ""}</span>` : kept(v), "variant");
     return html;
   }).join("");
@@ -184,9 +186,10 @@ function renderNav() {
     section("Opened folders: vocals to chart", ownStems.length, simple(ownStems, e => e.vocals_added ? "♪ vocals charted"
       : draftFor(e.source) ? "♪ vocals charted, waiting for you to commit"
       : e.revocal ? "♪ chart has vocals, can chart again" : `<span class="warn">♪ has vocals.ogg, no vocal part</span>`)) +
-    section("Backing vocals to review", backingStaged.length, backingStaged.map(b => navButton(`folder:${b.folder}`, b.song,
-      (b.again ? "↺ committed before · " : "") + ((b.edits || []).length ? `✎ ${b.edits.length} edit${b.edits.length === 1 ? "" : "s"}`
-      : (b.flags || []).length ? `<span class="warn">⚠ lead may be missing in places</span>` : `backing vocals ${b.backing_db} dB vs the vocal track`))).join("")) +
+    section("Backing vocals to review", backingStaged.length, backingStaged.map(b => navButton(`folder:${b.folder}`, backingName(b),
+      (b.again ? "↺ committed before · " : b.kind === "split" ? "new song · " : "") + ((b.edits || []).length ? `✎ ${b.edits.length} edit${b.edits.length === 1 ? "" : "s"}`
+      : leadFlagged(b) ? `<span class="warn">⚠ lead may be missing in places</span>` : `backing vocals ${b.backing_db} dB vs the vocal track`)) +
+      (b.kind === "split" ? songButtons([{ ...lib.state[b.source], source: b.source }], b.folder) : "")).join("")) +
     section("Failed", failed.length, simple(failed, e => `<span class="warn">${esc(e.error || "")}</span>`)) +
     section("Committed", committed.length, simple(committed, e => esc(e.variant || "") + backingNote(e)), false) +
     section("Skipped", skipped.length, simple(skipped, () => ""), false) +
@@ -210,9 +213,29 @@ function vocalsUndecided(entry, base) {
   return !!base && base.charted?.vocals === false && !entry.instrumental;
 }
 
-function readyCount() {
-  return Object.entries(lib.state).filter(([source, e]) => e.status === "split" && !(e.flags || []).length && e.staged &&
-    !vocalsUndecided(e, groupsFor(source).base)).length;
+// Everything under "Backing vocals to review": committed songs' splits, and new songs' lead/backing variants.
+const leadFlagged = b => (b.flags || []).some(f => f.startsWith("vocals:"));  // a new song's other stems may be flagged too
+const backingName = b => b.kind === "split" ? lib.state[b.source]?.name || b.variant_of : b.song;
+function backingQueue() {
+  return lib.songs.filter(s => s.kind === "backing" || (s.kind === "split" && lib.state[s.source]?.status === "split" &&
+    backingVariant(lib.state[s.source], s.source) === s)).sort((a, b) => backingName(a).localeCompare(backingName(b)));
+}
+function nextBacking(s) {  // the one after s's song, or null when it was the last one left
+  const rest = backingQueue().filter(b => b.source !== s.source), name = backingName(s);
+  return rest.find(b => backingName(b).localeCompare(name) > 0) || rest[0] || null;
+}
+
+// The lead/backing variant the queue prepared for a song that likely has backing vocals.
+function backingVariant(e, source) {
+  const folder = e?.backing?.variant;
+  return folder ? lib.songs.find(s => s.folder === folder && s.source === source) : undefined;
+}
+
+function readyCount() {  // same rule as library.commit_ready
+  return Object.entries(lib.state).filter(([source, e]) => {
+    return e.status === "split" && !(e.flags || []).length && e.staged && !vocalsUndecided(e, groupsFor(source).base) &&
+      !backingVariant(e, source);
+  }).length;
 }
 
 function updateReadyButton() {
@@ -259,9 +282,10 @@ function selectByKey(key) {
 }
 
 function nextToReview() {
-  const i = reviewOrder.indexOf(curKey);
-  const rest = reviewOrder.filter(k => k !== curKey);
-  return rest.length ? (reviewOrder[i + 1] && reviewOrder[i + 1] !== curKey ? reviewOrder[i + 1] : rest[0]) : null;
+  const here = cur?.source ? `song:${cur.source}` : curKey;  // a variant's page counts as its song's
+  const i = reviewOrder.indexOf(here);
+  const rest = reviewOrder.filter(k => k !== here);
+  return rest.length ? reviewOrder[i + 1] || rest[0] : null;
 }
 
 // ------------------------------------------------------------------ committed / skipped / failed
@@ -462,10 +486,10 @@ async function loadStaged(song) {
   cur = song; buffers = {}; offset = 0; mode = "split"; mute = {}; solo = {}; vol = {}; editSel = null;
   $("#main").innerHTML = `<h2>${esc(song.song)}</h2><p class="loading">Loading audio…</p>`;
   const wanted = [["original", song.original_file || "original.ogg"]];
-  song.editable = song.kind === "backing" && song.has_before && song.raw.includes("vocals_lead") && song.raw.includes("vocals_backing");
+  song.editable = (song.kind === "backing" || song.kind === "split") && song.has_before && song.raw.includes("vocals_lead") && song.raw.includes("vocals_backing");
   if (song.editable) {  // vocals.ogg and song.ogg are built live from these (see startRouting)
     song.edits = song.edits || [];
-    wanted.push(["raw/vocals_lead", "raw/vocals_lead.ogg"], ["raw/vocals_backing", "raw/vocals_backing.ogg"], ["before/song", "before/song.ogg"]);
+    wanted.push(["raw/vocals_lead", "raw/vocals_lead.ogg", song.raw_folder], ["raw/vocals_backing", "raw/vocals_backing.ogg", song.raw_folder], ["before/song", "before/song.ogg"]);
   }
   for (const f of song.files) if (f !== "original" && !(song.editable && (f === "vocals" || f === "song"))) wanted.push([`split/${f}`, `${f}.ogg`]);
   for (const f of song.truth) wanted.push([`truth/${f}`, `truth/${f}.ogg`]);
@@ -574,6 +598,7 @@ function render() {
       <div class="note">${isBacking ? "Solo Vocals and listen where the chart has singing: if the lead is gone there, discard this split."
         : "Try a variant below: “fill from other” gives an instrument the model's unclassified audio while it is charted."}</div></div>` : ""}
     ${isBench || isBacking ? "" : vocalsCard(s)}
+    ${!isBench && !isDraft ? newBackingCard(s) : ""}
     ${isBacking ? `<div class="card"><b>Listen before committing</b><p class="note" style="margin:4px 0 0">Solo <b>Vocals</b> to hear what's left as the lead,
       and under Raw model outputs solo <b>vocals: backing</b> to hear what moves to song.ogg (<b>vocals</b> there is ${s.again ? "the original vocals.ogg, before the backing vocals were moved" : "vocals.ogg as it is now"}).
       Hold-to-miss isn't simulated for vocals: mute Vocals to hear what plays when you miss. Doubled leads, duets and close harmonies don't always split cleanly.</p></div>` : ""}
@@ -623,6 +648,7 @@ function render() {
     c.onclick = e => { const r = c.getBoundingClientRect(); seek((e.clientX - r.left) / r.width * duration); };
   });
   wireEditor(s);
+  if ($("#open-backing")) $("#open-backing").onclick = () => selectByKey(`folder:${lib.state[s.source].backing.variant}`);
   const miss = $("#miss");
   if (miss) {
     miss.onpointerdown = () => { missHeld = true; update(); };
@@ -778,8 +804,7 @@ function wireDecisions(s) {
   const msg = (id, text, err) => { const m = $(id); m.textContent = text; m.className = `status-msg${err ? " err" : ""}`; };
   if (s.kind === "backing") {
     const act = async (action, working) => {
-      const rest = lib.songs.filter(b => b.kind === "backing" && b.folder !== s.folder).sort((a, b) => a.song.localeCompare(b.song));
-      const next = rest.find(b => b.song.localeCompare(s.song) > 0) || rest[0];
+      const next = nextBacking(s);
       document.querySelectorAll("#commit, #skip").forEach(b => b.disabled = true);
       msg("#decide-msg", working);
       try {
@@ -806,7 +831,8 @@ function wireDecisions(s) {
     return;
   }
   const decide = async (action, body) => {
-    const next = nextToReview();
+    const inBacking = backingVariant(lib.state[s.source], s.source) && nextBacking(s);
+    const next = inBacking ? `folder:${inBacking.folder}` : nextToReview();
     document.querySelectorAll("#commit, #skip, #build").forEach(b => b.disabled = true);
     try {
       stop();
@@ -817,7 +843,14 @@ function wireDecisions(s) {
       document.querySelectorAll("#commit, #skip, #build").forEach(b => b.disabled = false);
     }
   };
-  $("#commit").onclick = () => decide("commit", { folder: s.folder });
+  $("#commit").onclick = async () => {
+    if (s.editable) {  // an edit made just now may not be saved yet
+      clearTimeout(editSaveTimer);
+      try { await api("backing/edits", { folder: s.folder, edits: s.edits || [] }); }
+      catch (err) { return msg("#decide-msg", err.message, true); }
+    }
+    decide("commit", { folder: s.folder });
+  };
   $("#skip").onclick = () => decide("skip", { source: s.source });
   $("#gate-db").oninput = e => { $("#gate-val").textContent = `${e.target.value} dB`; $("#gate").checked = true; };
   $("#build").onclick = async () => {
@@ -971,8 +1004,21 @@ function scheduleRouting() {
   set(routing.backV.gain, ([, b]) => b); set(routing.backS.gain, ([, b]) => 1 - b);
 }
 
+// On a new split: where the lead/backing variant is, or what it holds.
+function newBackingCard(s) {
+  if (s.backing_model) return `<div class="card"><b>Backing vocals in song.ogg</b><p class="note" style="margin:4px 0 0">vocals.ogg has the lead singer only;
+    the backing vocals are in song.ogg, so they keep playing when you miss. Solo <b>Vocals</b> to hear the lead, and under Raw model outputs
+    <b>vocals: backing</b> to hear what moved. ${s.editable ? "Where the model got it wrong, fix it under “Edit lead and backing”. " : ""}If it's no good, commit the plain split instead.
+    ${s.has_before && !/\.sng$/i.test(s.source) ? "The stems with the vocals together are kept in the song folder, so you can put them back or edit again after committing." : ""}</p></div>`;
+  const v = !s.variant_of && backingVariant(lib.state[s.source], s.source);
+  return v ? `<div class="card"><b>This song likely has backing vocals</b>
+    <p style="margin:4px 0 8px">A version with the lead in vocals.ogg and the backing vocals in song.ogg is prepared${leadFlagged(v) ? `, but <span class="warn">the lead may be missing in places</span>` : ""}.
+      This page is the plain split, with all the singing in vocals.ogg.</p>
+    <button class="btn primary" id="open-backing">Listen to the lead/backing version</button></div>` : "";
+}
+
 function editorCard(s) {
-  if (s.kind !== "backing") return "";
+  if (s.kind !== "backing" && !s.editable) return "";
   if (!s.editable) return `<div class="card"><b>Edit lead and backing</b><p class="note">Not available for this split: song.ogg in the song folder
     changed since it was prepared, or the split's files are missing. Discard it and prepare it again to edit.</p></div>`;
   return `<div class="card" id="editor">
@@ -1145,6 +1191,8 @@ async function renderSetup() {
         <select id="model">${Object.entries(setup.models).map(([k, v]) => `<option value="${esc(k)}" ${k === st.model ? "selected" : ""}>${esc(v)}</option>`).join("")}</select></div>
       <label class="opt"><input type="checkbox" id="auto-variants" ${st.auto_variants ? "checked" : ""}>
         For flagged songs, also prepare a “fill from other + gated song” variant to compare</label><br>
+      <label class="opt"><input type="checkbox" id="auto-backing" ${st.auto_backing ? "checked" : ""}>
+        Check new songs for backing vocals, and split them from the lead when a song likely has them (a one-time 1.7 GB model download)</label><br>
       <label class="opt"><input type="checkbox" id="retry-failed" ${st.retry_failed ? "checked" : ""}> Retry songs that failed before</label>
       <div class="row" style="margin-top:10px"><label for="charter-name">Your charter name</label>
         <input type="text" id="charter-name" value="${esc(st.charter_name || "")}" placeholder="e.g. your alias" style="max-width:220px; flex:none">
@@ -1180,8 +1228,8 @@ async function renderSetup() {
     <div class="card">
       <h3>Shortcuts</h3>
       <button class="btn" id="commit-ready"></button>
-      <p class="note">Commits the plain split of every song in “Ready to review” in one go (flagged songs, and songs with no vocals charted
-        that you haven't marked as instrumentals, are left for you to check).
+      <p class="note">Commits the plain split of every song in “Ready to review” in one go. Left for you to check: flagged songs, songs under
+        “Backing vocals to review”, and songs with no vocals charted that you haven't marked as instrumentals.
         Each can still be undone individually. Rescan songs in YARG afterwards.</p>
       <div class="status-msg" id="ready-msg"></div>
     </div>`;
@@ -1199,6 +1247,7 @@ async function renderSetup() {
   $("#root-browse").onclick = () => showBrowser(browserPath ?? (st.roots[0] || ""), addRoot);
   $("#model").onchange = e => save({ model: e.target.value });
   $("#auto-variants").onchange = e => save({ auto_variants: e.target.checked });
+  $("#auto-backing").onchange = e => save({ auto_backing: e.target.checked });
   $("#retry-failed").onchange = e => save({ retry_failed: e.target.checked });
   $("#charter-name").onchange = async e => {
     try { setup.settings = (await api("settings", { charter_name: e.target.value })).settings; msg("#charter-msg", "Saved."); renderCharterPrompt(); }

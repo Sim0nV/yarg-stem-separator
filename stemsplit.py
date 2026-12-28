@@ -22,6 +22,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -520,12 +521,16 @@ def split_song(song_dir, model=DEFAULT_MODEL, staging=STAGING_DIR, source=None, 
 LEAD, BACKING = "vocals_lead", "vocals_backing"  # raw/ file names of the lead/backing split
 
 
+_backing_model_lock = threading.Lock()  # the split queue and the review page's jobs may both want it
+
+
 def lead_vocals(vocals, sr):
     """The lead vocals in a vocal stem, from BACKING_MODEL (loaded if needed; see unload_backing_model)."""
-    mi = get_separator(BACKING_MODEL).model_instance
-    if hasattr(mi, "overlap"):
-        mi.overlap = BACKING_OVERLAP
-    out = separate(vocals, sr, BACKING_MODEL)
+    with _backing_model_lock:
+        mi = get_separator(BACKING_MODEL).model_instance
+        if hasattr(mi, "overlap"):
+            mi.overlap = BACKING_OVERLAP
+        out = separate(vocals, sr, BACKING_MODEL)
     # Karaoke models name the lead "vocals" (the rest is "instrumental"); fall back to any vocal-ish name.
     key = next((k for k in ("vocals", "lead vocals", "lead") if k in out),
                next((k for k in out if "vocal" in k and "back" not in k and "instr" not in k), None))
@@ -536,12 +541,13 @@ def lead_vocals(vocals, sr):
 
 def unload_backing_model():
     """BACKING_MODEL is rarely used: don't keep it in (GPU) memory next to the main model."""
-    if _separators.pop(BACKING_MODEL, None) is not None:
-        try:
-            import torch
-            torch.cuda.empty_cache()
-        except Exception:
-            pass
+    with _backing_model_lock:
+        if _separators.pop(BACKING_MODEL, None) is not None:
+            try:
+                import torch
+                torch.cuda.empty_cache()
+            except Exception:
+                pass
 
 
 def split_backing(vocals, sr, raw_dir=None, keep_loaded=False):
@@ -606,11 +612,25 @@ def probe_backing(vocals, sr):
             "width_db": width, "seconds": round(len(excerpt) / sr)}
 
 
+# A lead/backing split is flagged when the lead is audible in less than this share of the charted singing.
+BACKING_FLAG_COVERAGE = 0.6
+
+
+def lead_flags(before, after):
+    """Flags for a lead/backing split, from how much of the charted singing the vocal stem covers before and
+    after it: lead singing that the model took for backing shows as charted time with no lead."""
+    if before is None or after is None or after >= BACKING_FLAG_COVERAGE or after > before - 0.2:
+        return []
+    return [f"vocals: the lead is audible in only {after:.0%} of the charted singing (the whole vocal track: "
+            f"{before:.0%}); the model may have taken lead singing for backing vocals"]
+
+
 def remix(staged, fill=(), gate_song_db=None, backing=False):
     """Build a variant of a staged song from its raw model outputs. Returns the new folder name.
 
     backing: split the vocal stem into lead and backing vocals; vocals.ogg keeps only the lead,
-    and the backing vocals go to song.ogg (so they keep playing when the singer misses)."""
+    and the backing vocals go to song.ogg (so they keep playing when the singer misses). The two
+    files with the vocals still together are kept in before/, for editing the split or undoing it."""
     staged = Path(staged)
     report = read_manifest(staged)
     base_folder = report.get("raw_from") or staged.name
@@ -626,6 +646,13 @@ def remix(staged, fill=(), gate_song_db=None, backing=False):
         stems["vocals"] = stems[LEAD]
     chart_dir = report.get("chart_dir", report["source"])
     files, new = assemble(mix, sr, stems, report["charted"], chart_spans(chart_dir), list(fill), gate_song_db)
+    before = {}
+    if backing and "vocals" in files:
+        before, whole_report = assemble(mix, sr, {**stems, "vocals": whole}, report["charted"], chart_spans(chart_dir),
+                                        list(fill), gate_song_db)
+        lost = lead_flags(*(r["stems"]["vocals"].get("chart_coverage") for r in (whole_report, new)))
+        if lost:  # says it better than the usual low-coverage flag
+            new["flags"] = [f for f in new["flags"] if not f.startswith("vocals:")] + lost
     parts = []
     if fill:
         parts.append("+".join({"piano": "keys"}.get(s, s) for s in fill) + " from other")
@@ -637,6 +664,7 @@ def remix(staged, fill=(), gate_song_db=None, backing=False):
             new["stems"]["vocals"]["reason"] = "lead vocals only; backing vocals moved to song.ogg"
         new["activity"]["raw/vocals"] = activity(whole, mix, sr)  # the raw file is still the whole vocal stem
         new["backing_model"] = BACKING_MODEL
+        new["backing_db"] = round(rms_db(stems[BACKING]) - rms_db(whole), 1)
     label = ", ".join(parts) or "plain"
     base = report.get("variant_of", report["song"])
     new.update(model=report["model"], seconds=report["seconds"], song=f"{base} [{label}]", variant=label,
@@ -648,6 +676,10 @@ def remix(staged, fill=(), gate_song_db=None, backing=False):
             new[key] = report[key]
     name = f"{base_folder} [{label}]"
     write_outputs(staged.parent / name, files, sr, new, original=original)
+    if before:
+        (staged.parent / name / "before").mkdir()
+        for n in ("vocals", "song"):
+            write_ogg(staged.parent / name / "before" / f"{n}.ogg", before[n], sr)
     return name
 
 
@@ -751,6 +783,8 @@ def main():
     p.add_argument("--limit", type=int, default=0, help="stop after this many songs")
     p.add_argument("--no-variants", action="store_true",
                    help="don't prepare a fill+gate variant for flagged songs")
+    p.add_argument("--no-backing", action="store_true",
+                   help="don't check for backing vocals and split them from the lead")
     p = sub.add_parser("undo", help="undo a commit: remove added stems, restore the original song audio")
     p.add_argument("songs", nargs="+", help="song folder(s)")
     p.add_argument("--staging", default=str(STAGING_DIR))
