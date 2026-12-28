@@ -22,6 +22,8 @@ import webbrowser
 from pathlib import Path
 
 import chartdoctor
+import chartedit
+import drums
 import library
 import stemsplit
 import vocals
@@ -99,22 +101,6 @@ def vocals_available():
     return _vocals_ok
 
 
-def add_vocals(job, staging, folder, lyrics):
-    base = vocals.base_folder(staging, folder)
-    source = stemsplit.read_manifest(base)["source"]
-    with library.edit_state(staging) as state:  # kept so a re-split can offer them again
-        library.set_song(state, source, lyrics=lyrics, instrumental=False)
-    vocals.add_vocals(base, lyrics, log=lambda step: job.update(step=step),
-                      credit=library.load_settings(staging)["charter_name"])
-    return base.name
-
-
-def remove_vocals(job, staging, folder):
-    base = vocals.base_folder(staging, folder)
-    vocals.remove_vocals(base)
-    return base.name
-
-
 def check_vocals_in_background(staging):
     """Look for committed songs with no vocals charted (slow the first time; see library)."""
     def run():
@@ -184,7 +170,8 @@ class QueueRunner:
     def _run(self, staging, settings):
         try:
             library.run_queue(settings["roots"], staging, settings["model"], settings["retry_failed"],
-                              auto_variants=settings["auto_variants"], auto_backing=settings["auto_backing"], log=self._log,
+                              auto_variants=settings["auto_variants"], auto_backing=settings["auto_backing"],
+                              auto_drums=settings["auto_drums"], log=self._log,
                               progress=self._progress, should_stop=lambda: self.stop_requested)
         except Exception as e:
             traceback.print_exc()
@@ -207,10 +194,10 @@ class QueueRunner:
             job["step"] = "splitting"
             if again:
                 library.resplit(staging, path, s["model"], s["auto_variants"], log=self._log,
-                                auto_backing=s["auto_backing"])
+                                auto_backing=s["auto_backing"], auto_drums=s["auto_drums"])
                 return path
             return library.split_folder(staging, path, s["model"], s["auto_variants"], log=self._log,
-                                        auto_backing=s["auto_backing"])
+                                        auto_backing=s["auto_backing"], auto_drums=s["auto_drums"])
         finally:
             self.single = None
 
@@ -279,6 +266,10 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             return self.send_bytes((ROOT / "doctor.html").read_bytes(), "text/html; charset=utf-8")
         if self.path.startswith("/api/doctor/"):
             return self.doctor_get()
+        if self.path.split("?")[0] in ("/editor", "/editor.html"):
+            return self.send_bytes((ROOT / "editor.html").read_bytes(), "text/html; charset=utf-8")
+        if self.path.startswith("/api/editor/"):
+            return self.editor_get()
         if self.path.startswith("/api/job/"):
             job = _jobs.get(self.path.rsplit("/", 1)[-1])
             return self.send_json(job or {"status": "error", "error": "unknown job"})
@@ -307,6 +298,48 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             return self.send_json({"error": "not found"}, 404)
         except (ValueError, KeyError, OSError) as e:
             return self.send_json({"error": str(e)}, 400)
+
+    def editor_get(self):
+        url = urllib.parse.urlsplit(self.path)
+        q = {k: v[0] for k, v in urllib.parse.parse_qs(url.query).items()}
+        target = q.get("target")
+        try:
+            if url.path == "/api/editor/songs":
+                return self.send_json({"songs": chartedit.songs(self.staging)})
+            if url.path == "/api/editor/load":
+                return self.send_json(chartedit.load(self.staging, target))
+            if url.path == "/api/editor/audio":
+                path = chartedit.audio_file(self.staging, target, q.get("track"))
+                return self.send_bytes(path.read_bytes(), "audio/ogg")
+            if url.path == "/api/editor/analysis":
+                return self.send_bytes(chartedit.analysis(self.staging, target, q.get("part"), self.staging / "doctor-cache")
+                                       .read_bytes(), "application/json")
+            return self.send_json({"error": "not found"}, 404)
+        except (ValueError, KeyError, OSError) as e:
+            return self.send_json({"error": str(e)}, 400)
+
+    def editor_post(self, action, body):
+        target = body.get("target")
+        credit = library.load_settings(self.staging)["charter_name"]
+        if action == "save":
+            return {"ok": True, **chartedit.save(self.staging, target, body.get("part"), body.get("data") or {},
+                                                 body.get("version"), credit)}
+        if action == "restore":
+            chartedit.restore(self.staging, target)
+            return {"ok": True}
+        if action == "lower":
+            return {"difficulties": chartedit.rebuild_lower(self.staging, target, body.get("expert") or [])}
+        if action == "analysis":
+            part, cache = body.get("part"), self.staging / "doctor-cache"
+            if part not in chartedit.PARTS:
+                raise ValueError("unknown part")
+            return {"job": start_job(lambda job: chartedit.analysis(
+                self.staging, target, part, cache, log=lambda step: job.update(step=step)).name)}
+        if action == "retime":
+            lines, a, b = body.get("lines") or [], float(body.get("from") or 0), float(body.get("to") or 0)
+            return {"job": start_job(lambda job: json.dumps(chartedit.retime(
+                self.staging, target, lines, a, b, log=lambda step: job.update(step=step))))}
+        raise ValueError("unknown action")
 
     def doctor_song(self, song):
         """A song folder the doctor may read and change: any local folder with a notes.mid."""
@@ -391,7 +424,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 "has_settings": bool(library.load_settings(self.staging)["roots"]), "queue_running": QUEUE.running,
                 "vocals_checking": library.vocals_check_running(),
                 "backing_scan": dict(library.backing_progress),
-                "vocals": vocals_available()}
+                "vocals": vocals_available(), "drums": dict(zip(("ok", "why"), drums.available()))}
 
     # ------------------------------------------------------------ writes
     def do_POST(self):
@@ -404,6 +437,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             action = self.path.removeprefix("/api/")
             if action.startswith("doctor/"):
                 return self.send_json(self.doctor_post(action.removeprefix("doctor/"), body))
+            if action.startswith("editor/"):
+                return self.send_json(self.editor_post(action.removeprefix("editor/"), body))
             if action == "remix":
                 folder = self.staged_folder(body.get("folder"))
                 fill = [s for s in body.get("fill", []) if s in stemsplit.STEM_MAP]
@@ -420,10 +455,16 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                     raise ValueError("paste the lyrics first")
                 if len(lyrics) > 50000:
                     raise ValueError("that's too long for one song's lyrics")
-                return self.send_json({"job": start_job(lambda job: add_vocals(job, self.staging, folder, lyrics))})
-            if action == "vocals/remove":
+                return self.send_json({"job": start_job(lambda job: library.add_vocals(
+                    self.staging, folder, lyrics, log=lambda step: job.update(step=step)))})
+            if action in ("vocals/remove", "drums/remove"):
+                folder, part = self.staged_folder(body.get("folder")), action.split("/")[0]
+                return self.send_json({"job": start_job(lambda job: library.remove_part(
+                    self.staging, folder, part, log=lambda step: job.update(step=step)))})
+            if action == "drums":
                 folder = self.staged_folder(body.get("folder"))
-                return self.send_json({"job": start_job(lambda job: remove_vocals(job, self.staging, folder))})
+                return self.send_json({"job": start_job(lambda job: library.add_drums(
+                    self.staging, folder, log=lambda step: job.update(step=step)))})
             if action == "vocals/committed":
                 source, lyrics = self.known_source(body.get("source")), str(body.get("lyrics") or "")
                 if not lyrics.strip():
@@ -548,7 +589,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             if len(name) > 60 or any(c in name for c in "=[],"):
                 raise ValueError("a charter name can't be longer than 60 characters or contain = [ ] or a comma")
             settings["charter_name"] = name
-        for key in ("auto_variants", "auto_backing", "retry_failed"):
+        for key in ("auto_variants", "auto_backing", "auto_drums", "retry_failed"):
             if key in body:
                 settings[key] = bool(body[key])
         library.save_settings(self.staging, settings)

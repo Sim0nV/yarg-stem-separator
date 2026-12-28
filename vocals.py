@@ -28,6 +28,8 @@ VOCAL_RANGE = (36, 84)  # pitches YARG / Rock Band accept for vocal notes
 PHRASE_NOTE, OVERDRIVE_NOTE = 105, 116
 ALIGN_BUNDLE = "HUBERT_ASR_LARGE"  # beat MMS_FA (same size) on hand-charted songs, most on held "ooh"s
 ALIGN_MODEL_FILE = "hubert-asr-large.pth"
+GENERATED = {"vocals": "vocals_chart", "drums": "drums_chart"}  # generated part -> its report in the manifest
+DRUMS_FLAG = "drums: charted automatically; listen and check them in the chart editor before committing"
 CHART_DIR = "chart"  # inside a staged folder: the generated notes.mid / song.ini
 MAX_DELAY_MS = 100  # song.ini delay / .chart Offset small enough for vocal notes to ignore
 
@@ -98,6 +100,20 @@ def parse_lyrics(text):
     return lines, notes
 
 
+def lyric_data():
+    """Learned from hand-made vocal charts (weights/lyrics.json): "syllables", how charters split words the
+    hyphenation dictionary gets wrong for singing; "late", how many seconds after a syllable starts the
+    aligner hears its first letter (vowels: about 0.1 s), [at the start of a word, inside one]."""
+    global _lyric_data
+    if _lyric_data is None:
+        path = Path(__file__).resolve().parent / "weights" / "lyrics.json"
+        _lyric_data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {"syllables": {}, "late": {}}
+    return _lyric_data
+
+
+_lyric_data = None
+
+
 def syllables(word, dic):
     """Display syllables of a word: 'hangin'' -> ['hang-', "in'"]; 'twenty-one' -> ['twen-', 'ty=', 'one'].
 
@@ -105,7 +121,12 @@ def syllables(word, dic):
     out = []
     parts = [p for p in word.split("-") if p]
     for pi, part in enumerate(parts):
-        sy = dic.inserted(part).split("-") if len(letters(part)) > 3 else [part]
+        known = lyric_data()["syllables"].get(letters(part))
+        if known and len(letters(part)) == len(part):
+            cuts = np.cumsum([0] + [len(s) for s in known.split("-")])
+            sy = [part[a:b] for a, b in zip(cuts, cuts[1:])]
+        else:
+            sy = dic.inserted(part).split("-") if len(letters(part)) > 3 else [part]
         sy = [s for s in sy if s]
         for si, s in enumerate(sy):
             last_of_part, last_of_word = si == len(sy) - 1, pi == len(parts) - 1 and si == len(sy) - 1
@@ -191,18 +212,20 @@ def align_emissions(em, fps, dic, lines):
 
 
 def track_pitch(x, dev):
-    """(MIDI pitch per 10 ms frame with NaN where unvoiced, voiced mask)."""
+    """Per 10 ms frame: (MIDI pitch, NaN where unvoiced; voiced mask; loudness in dB)."""
     import librosa
     import torch
     import torchcrepe
     f0, per = torchcrepe.predict(torch.from_numpy(x)[None], SR, hop_length=int(SR * HOP), fmin=60, fmax=1000,
-                                 model="full", batch_size=1024, device=dev, return_periodicity=True,
+                                 model="full", batch_size=256, device=dev, return_periodicity=True,
                                  decoder=torchcrepe.decode.viterbi)
+    if dev == "cuda":
+        torch.cuda.empty_cache()
     rms = librosa.feature.rms(y=x, frame_length=1024, hop_length=int(SR * HOP), center=True)[0]
     n = min(f0.shape[1], len(rms))
     f0, per, db = f0[0, :n].cpu().numpy(), per[0, :n].cpu().numpy(), 20 * np.log10(rms[:n] + 1e-9)
     voiced = (per > 0.4) & (db > np.percentile(db, 95) - 30)
-    return np.where(voiced, 69 + 12 * np.log2(np.maximum(f0, 1) / 440), np.nan), voiced
+    return np.where(voiced, 69 + 12 * np.log2(np.maximum(f0, 1) / 440), np.nan), voiced, db
 
 
 def voiced_end(voiced, a, limit, max_gap=6):
@@ -215,27 +238,74 @@ def voiced_end(voiced, a, limit, max_gap=6):
     return limit
 
 
-def syllable_notes(aligned, midi, voiced):
-    """[[start s, end s, pitch, lyric, line index], ...] with '+' slide notes where the pitch moves."""
+def song_tuning(midi):
+    """How far the singing is from concert pitch, in semitones (-0.5 to 0.5); 0 when it's unclear."""
+    sung = midi[~np.isnan(midi)]
+    if len(sung) < 200:
+        return 0.0
+    z = np.exp(2j * np.pi * sung).mean()
+    return float(np.angle(z) / 2 / np.pi) if abs(z) > 0.12 else 0.0
+
+
+def song_scale(midi):
+    """The 7 pitch classes of the key most of the singing is in, or None when no key stands out."""
+    sung = midi[~np.isnan(midi)]
+    if len(sung) < 200:
+        return None
+    share = np.bincount(np.round(sung).astype(int) % 12, minlength=12) / len(sung)
+    scales = [{(k + i) % 12 for i in (0, 2, 4, 5, 7, 9, 11)} for k in range(12)]
+    best = max(scales, key=lambda s: sum(share[i] for i in s))
+    return best if sum(share[i] for i in best) >= 0.8 else None
+
+
+# How notes are cut from the pitch curve; tuned on Harmonix's vocal charts.
+OUT_OF_KEY = 0.35  # a note outside the key must fit this much better (semitones)
+END_DROP = 8  # dB under a note's loudest part where it ends
+SLIDE_FROM = 0.25  # shortest syllable (s) that can slide
+SLIDE_STEP, SLIDE_HOLD = 1.2, 8  # pitch change (semitones) that starts a slide note, and frames it must last
+
+
+def syllable_notes(aligned, midi, voiced, db):
+    """[[start s, end s, pitch, lyric, line index], ...] with '+' slide notes where the pitch moves.
+
+    A word can bring its own "syllables" (as charted: "hang-", "in'"); otherwise it's split here."""
     import pyphen
     from scipy.ndimage import median_filter
 
-    dic = pyphen.Pyphen(lang="en_US")
+    dic, late = pyphen.Pyphen(lang="en_US"), lyric_data()["late"]
     notes = []
     for li, words in enumerate(aligned):
         for w in words:
             pos, chars = 0, w["chars"]
-            for s in syllables(w["word"], dic):
+            for si, s in enumerate(w.get("syllables") or syllables(w["word"], dic)):
                 n = max(1, len(letters(s)))
                 c0, c1 = chars[min(pos, len(chars) - 1)], chars[min(pos + n, len(chars)) - 1]
-                notes.append({"line": li, "text": s, "start": c0[0], "end": c1[1]})
+                start = max(0.0, c0[0] - late.get(letters(s)[:1], (0, 0))[si > 0])
+                if notes:
+                    start = max(start, notes[-1]["start"] + 0.06)
+                notes.append({"line": li, "text": s, "start": start, "end": max(c1[1], start + 0.06)})
                 pos += n
+    midi = midi - song_tuning(midi)
+    scale = song_scale(midi)
+
+    def nearest(p):
+        low = int(np.floor(p))
+        return min((low, low + 1), key=lambda n: abs(p - n) + (OUT_OF_KEY if scale and n % 12 not in scale else 0))
+
     for i, n in enumerate(notes):  # hold each syllable for as long as the singing carries on
         nxt = notes[i + 1]["start"] if i + 1 < len(notes) else n["end"] + 2
-        n["end"] = max(n["end"], voiced_end(voiced, int(n["start"] / HOP), min(len(voiced), int(nxt / HOP) - 3)) * HOP)
-        n["end"] = min(n["end"], nxt - 0.03, n["start"] + 4.0)
+        a, limit = int(n["start"] / HOP), min(len(voiced), int(nxt / HOP) - 2)
+        end = a + 5
+        if limit > a:
+            heard = min(int(n["end"] / HOP), max(limit, a + 3))  # never end before its last letter
+            end = max(heard, voiced_end(voiced, min(a + 8, limit), limit))
+            if end - a > 8:  # ... or until it has faded out
+                quiet = np.percentile(db[a:end], 90) - END_DROP
+                while end > max(heard, a + 6) and db[min(end, len(db)) - 1] < quiet:
+                    end -= 1
+        n["end"] = max(n["start"] + 0.05, min(end * HOP, nxt - 0.03, n["start"] + 5.0))
 
-    events, last_pitch = [], 60
+    events, pitched, last_pitch = [], [], 60
     for n in notes:
         a, b = n["start"], n["end"]
         seg = midi[int(a / HOP):int(b / HOP)]
@@ -244,32 +314,37 @@ def syllable_notes(aligned, midi, voiced):
             events.append([a, b, last_pitch, n["text"], n["line"]])
             continue
         sm = median_filter(np.where(ok, seg, np.nanmedian(seg)), size=7)
-        r = np.round(sm).astype(int)
-        parts, s0 = [], 0  # runs of steady pitch; runs under 150 ms join the one before
-        for i in range(1, len(r) + 1):
-            if i == len(r) or (abs(r[i] - r[s0]) >= 1 and abs(sm[i] - np.median(sm[s0:i])) > 0.8):
-                if i - s0 >= 15 or not parts:
-                    parts.append([s0, i, int(round(np.median(sm[s0:i])))])
-                else:
-                    parts[-1][1] = i
-                s0 = i
-        merged = [parts[0]]
-        for p in parts[1:]:
-            if abs(p[2] - merged[-1][2]) < 2:
-                merged[-1][1] = p[1]
+        parts = [[0, len(sm)]]
+        if b - a >= SLIDE_FROM:
+            r = np.round(sm).astype(int)
+            parts, s0 = [], 0  # runs of steady pitch; very short ones join the one before
+            for i in range(1, len(r) + 1):
+                if i == len(r) or (r[i] != r[s0] and abs(sm[i] - np.median(sm[s0:i])) > SLIDE_STEP):
+                    if i - s0 >= SLIDE_HOLD or not parts:
+                        parts.append([s0, i])
+                    else:
+                        parts[-1][1] = i
+                    s0 = i
+        merged = []
+        for x0, x1 in parts:
+            q = sm[x0:x1]
+            if len(q) >= 8:  # the middle of a note: singers scoop into it and fall off its end
+                q = q[int(len(q) * 0.25):max(int(len(q) * 0.25) + 4, int(len(q) * 0.85))]
+            pitch = nearest(float(np.median(q)))
+            if merged and merged[-1][2] == pitch:
+                merged[-1][1] = x1
             else:
-                merged.append(p)
-        if b - a < 0.45:
-            merged = [[0, len(r), int(round(np.median(sm)))]]
-        merged = merged[:3]
+                merged.append([x0, x1, pitch])
+        merged = merged[:4]
         for k, (x0, _, pitch) in enumerate(merged):
             s = a if k == 0 else a + x0 * HOP
             e = b if k == len(merged) - 1 else a + merged[k + 1][0] * HOP
             events.append([s, e, pitch, n["text"] if k == 0 else "+", n["line"]])
+            pitched.append(pitch)
         last_pitch = merged[-1][2]
 
     if events:  # octave errors: pull stray notes towards the singer's usual range
-        med = np.median([e[2] for e in events])
+        med = np.median(pitched or [60])
         for e in events:
             while e[2] - med > 9:
                 e[2] -= 12
@@ -277,6 +352,29 @@ def syllable_notes(aligned, midi, voiced):
                 e[2] += 12
             e[2] = int(min(VOCAL_RANGE[1], max(VOCAL_RANGE[0], e[2])))
     return events
+
+
+def chart_window(x, lines, start, end):
+    """Time and pitch given syllables again from the 16 kHz vocals between start and end seconds.
+
+    lines: per phrase, its words, each a list of syllables as charted. Returns syllable_notes()'s events
+    in seconds from the start of the song, with the phrase's index in lines."""
+    dev = device()
+    a, b = int(start * SR), int(end * SR)
+    em, fps, dic = emissions(x[a:b], dev)
+    words = [["".join(s.rstrip("-=") for s in w) for w in line] for line in lines]
+    aligned = align_emissions(em, fps, dic, words)
+    for line, charted in zip(aligned, lines):
+        for w, sy in zip(line, charted):
+            w["syllables"] = sy
+    midi, voiced, db = track_pitch(x, dev)  # the whole song, for its key and tuning
+    shift = round(start / HOP) * HOP
+    for line in aligned:
+        for w in line:
+            w["chars"] = [(s + shift, e + shift) for s, e in w["chars"]]
+    last = int(end / HOP)
+    events = syllable_notes(aligned, midi, np.concatenate([voiced[:last], np.zeros(max(0, len(voiced) - last), bool)]), db)
+    return [[s, min(e, end), *rest] for s, e, *rest in events if s < end]
 
 
 # ---------------------------------------------------------------- chart writing
@@ -341,23 +439,27 @@ def vocal_track(notes, overdrive_every=4):
     return track, len(lines)
 
 
-def write_song_ini(src, dst, extra=None, credit=None):
-    """Copy song.ini with diff_vocals set, keeping its formatting and line endings.
+def write_song_ini(src, dst, extra=None, credit=None, ratings=None):
+    """Copy song.ini with the new part's difficulty set, keeping its formatting and line endings.
 
+    ratings: {key: value}, e.g. {"diff_vocals": 2}; a rating the song already has is kept.
     extra: {key: value} to add, for settings song.ini doesn't have yet (made from scratch if src is missing).
     credit: a charter name to add to the charter credits."""
     import chartfile
     raw = src.read_bytes() if src.exists() else b"[song]\r\n"
     nl = b"\r\n" if b"\r\n" in raw else b"\n"
     lines = raw.decode("utf-8-sig", errors="replace").splitlines()
-    found = False
-    for i, line in enumerate(lines):
-        m = re.match(r"\s*diff_vocals\s*=\s*(-?\d+)?", line, re.I)
-        if m:
-            found = True
-            if m.group(1) is None or int(m.group(1)) < 0:
-                lines[i] = "diff_vocals = 2"
-    add = ([] if found else ["diff_vocals = 2"]) + [f"{k} = {v}" for k, v in (extra or {}).items()]
+    add = []
+    for key, value in (ratings or {"diff_vocals": 2}).items():
+        for i, line in enumerate(lines):
+            m = re.match(rf"\s*{key}\s*=\s*(-?\d+)?", line, re.I)
+            if m:
+                if m.group(1) is None or int(m.group(1)) < 0:
+                    lines[i] = f"{key} = {value}"
+                break
+        else:
+            add.append(f"{key} = {value}")
+    add += [f"{k} = {v}" for k, v in (extra or {}).items()]
     if add:
         head = next((i for i, line in enumerate(lines) if line.strip().lower() == "[song]"), None)
         if head is None:
@@ -379,46 +481,61 @@ def delay_ms(chart_src):
     return chartfile.parse(src).offset * 1000 if src is not None and src.suffix == ".chart" else 0.0
 
 
+class ChartSource:
+    """A chart to add a generated part to: chart_src's notes.mid, or its notes.chart converted.
+
+    save() writes the chart and song.ini; out_dir may be chart_src itself."""
+
+    def __init__(self, chart_src):
+        import chartfile
+        chart_src = Path(chart_src)
+        src = stemsplit.chart_file(chart_src)
+        if src is None:
+            raise ValueError("this song has no notes.mid or notes.chart to add the new part to")
+        delay = delay_ms(chart_src)
+        if abs(delay) >= MAX_DELAY_MS:
+            raise ValueError(f"this song's chart is shifted {delay:g} ms against its audio (song.ini's delay or the "
+                             ".chart's Offset), which charting can't allow for yet")
+        self.name, self.extra, self.ini = src.name, {}, None
+        if src.suffix == ".chart":
+            self.extra = chartfile.ini_additions(chartfile.parse(src), chartfile.ini_values(chart_src / "song.ini"))
+        if (chart_src / "song.ini").exists():
+            self.ini = (chart_src / "song.ini").read_bytes()
+        self.mid = stemsplit.load_chart(chart_src)
+
+    def save(self, out_dir, ratings, credit=None):
+        out_dir = Path(out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        self.mid.save(str(out_dir / "notes.mid"))
+        if self.ini is not None or self.extra:
+            if self.ini is not None:
+                (out_dir / "song.ini").write_bytes(self.ini)
+            write_song_ini(out_dir / "song.ini", out_dir / "song.ini", self.extra, credit, ratings)
+
+
 def chart(vocal_audio, sr, lyrics, chart_src, out_dir, log=print, credit=None):
     """Write out_dir/notes.mid (chart_src's chart plus PART VOCALS) and song.ini. Returns a report.
 
     A notes.chart is converted to notes.mid; song.ini gains any settings the conversion needs."""
-    import chartfile
     lines, notes_text = parse_lyrics(lyrics)
     if not lines:
         raise ValueError("no lyrics to chart: paste the words, one sung line per line")
-    chart_src = Path(chart_src)
-    src = stemsplit.chart_file(chart_src)
-    if src is None:
-        raise ValueError("this song has no notes.mid or notes.chart to add the vocals to")
-    delay = delay_ms(chart_src)
-    if abs(delay) >= MAX_DELAY_MS:
-        raise ValueError(f"this song's chart is shifted {delay:g} ms against its audio (song.ini's delay or the "
-                         ".chart's Offset), which vocal charting can't allow for yet")
-    extra = {}
-    if src.suffix == ".chart":
-        extra = chartfile.ini_additions(chartfile.parse(src), chartfile.ini_values(chart_src / "song.ini"))
-    mid = stemsplit.load_chart(chart_src)
+    source = ChartSource(chart_src)
+    mid = source.mid
     dev = device()
     x = to_16k_mono(vocal_audio, sr)
     log("aligning lyrics")
     aligned = align(x, lines, dev)
     log("tracking pitch")
-    midi, voiced = track_pitch(x, dev)
-    events = syllable_notes(aligned, midi, voiced)
+    midi, voiced, db = track_pitch(x, dev)
+    events = syllable_notes(aligned, midi, voiced, db)
 
     grid = mid.ticks_per_beat // GRID_DIVISION
     notes = quantise(events, seconds_to_ticks(mid), grid)
     track, phrases = vocal_track(notes)
     mid.tracks = [t for t in mid.tracks if t.name.strip().upper() != "PART VOCALS"]
     mid.tracks.insert(1, track)
-    out_dir = Path(out_dir)
-    if out_dir.exists():
-        shutil.rmtree(out_dir)
-    out_dir.mkdir(parents=True)
-    mid.save(str(out_dir / "notes.mid"))
-    if (chart_src / "song.ini").exists() or extra:
-        write_song_ini(chart_src / "song.ini", out_dir / "song.ini", extra, credit)
+    source.save(out_dir, {"diff_vocals": 2}, credit)
 
     # Where to look first when checking: lines the aligner was unsure of, and singing with no lyrics.
     unsure = []
@@ -449,7 +566,7 @@ def chart(vocal_audio, sr, lyrics, chart_src, out_dir, log=print, credit=None):
             merged.append([a, b])
     merged = [[round(a, 1), round(b, 1)] for a, b in merged if b - a >= 1]
     return {"lyrics": lyrics, "notes": len(notes), "phrases": phrases, "lines": len(lines),
-            "source_file": src.name, "ini_added": extra,
+            "source_file": source.name, "ini_added": source.extra,
             "pitch_range": [min(n[2] for n in notes), max(n[2] for n in notes)],
             "unsure": unsure, "uncharted": merged, "notes_text": notes_text}
 
@@ -465,8 +582,13 @@ def _restage(staged, m, charted, chart_dir, extra):
              for p in (staged / "raw").glob("*.ogg")}
     files, report = stemsplit.assemble(mix, sr, stems, charted, stemsplit.chart_spans(chart_dir))
     keep = ("model", "seconds", "song", "source", "kind", "song_file", "original_file", "con", "sng", "resplit",
-            "chart_source")
-    report.update({k: m[k] for k in keep if k in m}, charted=charted, chart_dir=str(chart_dir), **extra)
+            "chart_source", "chart_origin", "vocals_chart", "drums_chart")
+    report.update({k: m[k] for k in keep if k in m}, charted=charted, chart_dir=str(chart_dir))
+    report.update(extra)
+    for k in [k for k in GENERATED.values() if report.get(k) is None]:
+        report.pop(k, None)
+    if report.get("drums_chart"):
+        report["flags"].append(DRUMS_FLAG)
     for p in staged.glob("*.ogg"):
         if p.name != original.name:
             p.unlink()
@@ -498,28 +620,70 @@ def add_vocals(staged, lyrics, log=print, credit=None):
         raise ValueError(why)
     staged = Path(staged)
     m = stemsplit.read_manifest(staged)
-    chart_src = Path(m.get("chart_source") or m.get("chart_dir") or m["source"])
     vocal_path = staged / "raw" / "vocals.ogg"
     if not vocal_path.exists():
         raise ValueError("the model produced no vocal track for this song")
     audio, sr = stemsplit.read_audio(vocal_path)
-    report = chart(audio, sr, lyrics, chart_src, staged / CHART_DIR, log, credit)
-    report["source_sha1"] = _sha1(chart_src / report["source_file"])
+    report = chart(audio, sr, lyrics, current_chart(staged, m), staged / CHART_DIR, log, credit)
     log("re-assembling the split with vocals")
-    return _restage(staged, m, {**m["charted"], "vocals": True}, staged / CHART_DIR,
-                    {"chart_source": str(chart_src), "vocals_chart": report})
+    return add_part(staged, m, "vocals", report)
+
+
+def chart_source(m):
+    """The folder with the chart a staged split's song came with."""
+    return Path(m.get("chart_source") or m.get("chart_dir") or m["source"])
+
+
+def chart_origin(m):
+    """{"source_file", "source_sha1"} of the song's own chart when a part was first added to it, or None."""
+    return m.get("chart_origin") or m.get("vocals_chart")
+
+
+def current_chart(staged, m):
+    """The folder of the chart to add a part to: with the parts generated so far, or the song's own."""
+    return Path(staged) / CHART_DIR if any(m.get(k) for k in GENERATED.values()) else chart_source(m)
+
+
+def add_part(staged, m, part, report):
+    """Re-assemble a staged base split after a part ("vocals" or "drums") was added to its chart."""
+    src, origin = chart_source(m), chart_origin(m)
+    if not origin:
+        name = stemsplit.chart_file(src).name
+        origin = {"source_file": name, "source_sha1": _sha1(src / name)}
+    origin = {k: origin[k] for k in ("source_file", "source_sha1")}
+    return _restage(staged, m, {**m["charted"], part: True}, Path(staged) / CHART_DIR,
+                    {"chart_source": str(src), "chart_origin": origin, GENERATED[part]: {**report, **origin}})
+
+
+def remove_part(staged, part):
+    """Undo add_part: the part goes back to not charted, its audio back into song.ogg."""
+    staged = Path(staged)
+    m = stemsplit.read_manifest(staged)
+    if not m.get(GENERATED[part]):
+        raise ValueError(f"this split has no generated {part}")
+    src = chart_source(m)
+    if not any(m.get(k) for p, k in GENERATED.items() if p != part):  # nothing generated is left: the song's own chart
+        m.pop("chart_origin", None)
+        report = _restage(staged, m, stemsplit.charted_instruments(src), src, {GENERATED[part]: None})
+        shutil.rmtree(staged / CHART_DIR, ignore_errors=True)
+        return report
+    import chartfile
+    import mido
+    out = staged / CHART_DIR
+    mid = mido.MidiFile(str(out / "notes.mid"), clip=True)
+    mid.tracks = [t for t in mid.tracks if t.name.strip().upper() != f"PART {part.upper()}"]
+    mid.save(str(out / "notes.mid"))
+    if (out / "song.ini").exists():
+        own = chartfile.ini_values(src / "song.ini")
+        lines, fmt = chartfile.read_ini_lines(out / "song.ini")
+        keys = {"vocals": ("diff_vocals",), "drums": ("diff_drums", "pro_drums")}[part]
+        chartfile.write_ini_lines(out / "song.ini", chartfile.set_ini_values(lines, {k: own.get(k) for k in keys}), fmt)
+    return _restage(staged, m, {**m["charted"], part: False}, out, {GENERATED[part]: None})
 
 
 def remove_vocals(staged):
-    """Undo add_vocals: back to the song's own chart, vocals left in song.ogg."""
-    staged = Path(staged)
-    m = stemsplit.read_manifest(staged)
-    if not m.get("vocals_chart"):
-        raise ValueError("this split has no generated vocals")
-    chart_src = Path(m["chart_source"])
-    report = _restage(staged, m, stemsplit.charted_instruments(chart_src), chart_src, {})
-    shutil.rmtree(staged / CHART_DIR, ignore_errors=True)
-    return report
+    """Undo add_vocals: vocals left in song.ogg, with no vocal part."""
+    return remove_part(staged, "vocals")
 
 
 def stage_committed(song_dir, staged, lyrics, source=None, original=None, log=print, credit=None):
