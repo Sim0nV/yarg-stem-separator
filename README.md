@@ -131,6 +131,11 @@ have). For AMD cards, the ROCm driver must already be installed (AMD supports Ub
   audio while it's charted (for processed guitars and synth keys). *Gate song.ogg*
   mutes leftover echoes and moves them into the instruments (full mix unchanged); don't
   use it when song.ogg holds real uncharted music.
+  *Backing vocals into song.ogg* (optional, for songs with charted vocals) splits the vocal
+  stem into lead and backing vocals with a second model (`mel_band_roformer_karaoke_becruily`,
+  a one-time 1.7 GB download). vocals.ogg keeps only the lead singer and the harmonies move
+  to song.ogg, so they keep playing when you miss. Doubled leads and close harmonies don't
+  always split cleanly: check *vocals: lead* and *vocals: backing* under Raw model outputs.
 - **Commit this version** (the plain split or any variant) adds the stems to the song folder,
   renames the original audio to `song.<ext>.orig` (e.g. `song.mp3.orig`), and writes `stemsplit-commit.json` listing
   what was added. **Skip song** leaves the folder untouched. Both clear that song's
@@ -140,6 +145,30 @@ have). For AMD cards, the ROCm driver must already be installed (AMD supports Ub
 - Committed songs can be **undone** from the page: the added files are removed and
   the original song audio (and chart, if vocals were added) is restored. After committing,
   rescan songs in YARG.
+
+### Backing vocals in committed songs
+
+*Library & splitting → Backing vocals in committed songs → Check committed songs* runs the
+lead/backing model on about 45 seconds of each committed song's vocals.ogg (the loudest part
+of each third of the song; about 10 seconds per song on a GPU) and lists the songs that likely
+have backing vocals as well as the lead. Nothing in your song folders changes. It can be
+stopped and carried on later, and only looks at a song again if its vocals.ogg changes.
+
+**Prepare N likely songs for review** then splits each of those songs' vocals.ogg (about 30
+seconds per song) into staging, without touching the song folders. They appear under
+*Backing vocals to review* on the left: listen (solo Vocals for the lead; under Raw model
+outputs, *vocals: backing* is what moves to song.ogg), then **Commit** or **Discard** each one.
+Splits where the lead goes missing in much of the charted singing are flagged: the model
+probably took lead singing for backing there. **Commit all unflagged** commits the rest
+without listening.
+
+On a committed song's page, **Move backing vocals into song.ogg** splits the whole vocals.ogg
+(about a minute): vocals.ogg keeps the lead and the backing vocals are added to song.ogg. The
+two files as they were stay in the folder as `vocals.ogg.prebacking` and `song.ogg.prebacking`
+(not `.ogg`, so YARG doesn't play them). **Put the backing vocals back** restores them exactly,
+and undoing the whole commit removes everything as before. Duets can be flagged too: the model
+may take the second singer for backing vocals, so listen before moving those. Not available
+for `.sng` packages yet.
 
 ### Songs with no vocals charted
 
@@ -320,6 +349,7 @@ page does is also available from the command line (on Linux use `.venv/bin/pytho
 .venv/Scripts/python.exe stemsplit.py queue "D:/Games/YARG"             # split all new songs
 .venv/Scripts/python.exe stemsplit.py split "<song folder>"             # one song, no queue
 .venv/Scripts/python.exe stemsplit.py remix "staging/<song>" --fill guitar,piano --gate-song
+.venv/Scripts/python.exe stemsplit.py remix "staging/<song>" --backing-vocals  # lead-only vocals.ogg
 .venv/Scripts/python.exe stemsplit.py undo "<song folder>"
 .venv/Scripts/python.exe stemsplit.py bench "<folder that already has real stems>"
 ```

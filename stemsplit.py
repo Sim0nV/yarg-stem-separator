@@ -9,7 +9,7 @@ Usage:
   python stemsplit.py split <song folder>... [--model NAME] [--staging DIR]
   python stemsplit.py bench <multitrack song folder>... [--model NAME]
   python stemsplit.py queue <library folder>... [--retry-failed] [--limit N]
-  python stemsplit.py remix <staging folder> [--fill guitar,piano] [--gate-song [DB]]
+  python stemsplit.py remix <staging folder> [--fill guitar,piano] [--gate-song [DB]] [--backing-vocals]
   python stemsplit.py undo <song folder>...
 """
 
@@ -33,6 +33,11 @@ MODELS_DIR = ROOT / "models"
 STAGING_DIR = ROOT / "staging"
 DEFAULT_MODEL = "BS-Roformer-SW.ckpt"
 MODEL_SR = 44100
+# Lead/backing ("karaoke") model, run on the vocal stem only when a backing-vocals variant is built.
+BACKING_MODEL = "mel_band_roformer_karaoke_becruily.ckpt"
+# Overlapping windows per chunk for that model: 2 is ~3x faster than the default 8 and sounds the same
+# (28 dB SDR between the two on a test song).
+BACKING_OVERLAP = 2
 
 # model stem name -> (YARG file name, song.ini difficulty tags, notes.mid track names)
 STEM_MAP = {
@@ -512,8 +517,100 @@ def split_song(song_dir, model=DEFAULT_MODEL, staging=STAGING_DIR, source=None, 
     return name, report
 
 
-def remix(staged, fill=(), gate_song_db=None):
-    """Build a variant of a staged song from its raw model outputs. Returns the new folder name."""
+LEAD, BACKING = "vocals_lead", "vocals_backing"  # raw/ file names of the lead/backing split
+
+
+def lead_vocals(vocals, sr):
+    """The lead vocals in a vocal stem, from BACKING_MODEL (loaded if needed; see unload_backing_model)."""
+    mi = get_separator(BACKING_MODEL).model_instance
+    if hasattr(mi, "overlap"):
+        mi.overlap = BACKING_OVERLAP
+    out = separate(vocals, sr, BACKING_MODEL)
+    # Karaoke models name the lead "vocals" (the rest is "instrumental"); fall back to any vocal-ish name.
+    key = next((k for k in ("vocals", "lead vocals", "lead") if k in out),
+               next((k for k in out if "vocal" in k and "back" not in k and "instr" not in k), None))
+    if key is None:
+        raise ValueError(f"the backing-vocals model gave no lead output (got {', '.join(out)})")
+    return out[key]
+
+
+def unload_backing_model():
+    """BACKING_MODEL is rarely used: don't keep it in (GPU) memory next to the main model."""
+    if _separators.pop(BACKING_MODEL, None) is not None:
+        try:
+            import torch
+            torch.cuda.empty_cache()
+        except Exception:
+            pass
+
+
+def split_backing(vocals, sr, raw_dir=None, keep_loaded=False):
+    """Split a vocal stem into (lead, backing) with BACKING_MODEL; backing is vocals minus lead.
+
+    With raw_dir, the result is cached there as vocals_lead.ogg / vocals_backing.ogg and reused."""
+    paths = [Path(raw_dir) / f"{n}.ogg" for n in (LEAD, BACKING)] if raw_dir else []
+    if paths and all(p.exists() for p in paths):
+        return tuple(fit_length(read_audio(p)[0], len(vocals), vocals.shape[1]) for p in paths)
+    try:
+        lead = lead_vocals(vocals, sr)
+    finally:
+        if not keep_loaded:
+            unload_backing_model()
+    backing = vocals - lead  # exact: lead + backing is the vocal stem
+    for p, data in zip(paths, (lead, backing)):
+        write_ogg(p, data, sr)
+    return lead, backing
+
+
+# A quick look for backing vocals: the model runs on a few of the loudest stretches of the
+# vocal stem (one per third of the song) instead of all of it.
+PROBE_SECONDS, PROBE_WINDOWS = 15, 3
+
+
+def probe_windows(vocals, sr, seconds=PROBE_SECONDS, count=PROBE_WINDOWS):
+    """[(start, end) frame ranges]: the loudest `seconds` of each of `count` equal parts of the song."""
+    win = int(seconds * sr)
+    if len(vocals) <= win * count:
+        return [(0, len(vocals))]
+    energy = np.square(vocals, dtype=np.float64).mean(axis=1)
+    csum = np.concatenate([[0.0], np.cumsum(energy)])
+    out = []
+    for k in range(count):
+        a, b = k * len(vocals) // count, (k + 1) * len(vocals) // count
+        if b - a <= win:
+            out.append((a, b))
+            continue
+        starts = np.arange(a, b - win, sr // 4)
+        best = int(starts[np.argmax(csum[starts + win] - csum[starts])])
+        out.append((best, best + win))
+    return out
+
+
+def probe_backing(vocals, sr):
+    """Estimate how much backing vocals a vocal stem holds, from a few short samples.
+
+    Returns {"backing_db": level of the backing relative to the whole vocal stem in the samples,
+    "backing_share": fraction of sung seconds in which the backing is within 10 dB of the stem,
+    "width_db": side (L-R) relative to mid (L+R) of the whole stem (wide-panned backing shows here),
+    "seconds": how much audio the model looked at}. The model stays loaded for the next song."""
+    excerpt = np.concatenate([vocals[a:b] for a, b in probe_windows(vocals, sr)])
+    backing = excerpt - lead_vocals(excerpt, sr)
+    act = np.array(activity(backing, excerpt, sr))
+    level = np.array(activity(excerpt, np.full_like(excerpt, 1.0), sr))  # dBFS per second
+    sung = level > level.max() - 30 if len(level) else level
+    width = None
+    if vocals.shape[1] == 2:
+        width = round(rms_db(vocals[:, 0] - vocals[:, 1]) - rms_db(vocals[:, 0] + vocals[:, 1]), 1)
+    return {"backing_db": round(rms_db(backing) - rms_db(excerpt), 1),
+            "backing_share": round(float((act[sung] > -10).mean()), 2) if sung.any() else 0.0,
+            "width_db": width, "seconds": round(len(excerpt) / sr)}
+
+
+def remix(staged, fill=(), gate_song_db=None, backing=False):
+    """Build a variant of a staged song from its raw model outputs. Returns the new folder name.
+
+    backing: split the vocal stem into lead and backing vocals; vocals.ogg keeps only the lead,
+    and the backing vocals go to song.ogg (so they keep playing when the singer misses)."""
     staged = Path(staged)
     report = read_manifest(staged)
     base_folder = report.get("raw_from") or staged.name
@@ -521,6 +618,12 @@ def remix(staged, fill=(), gate_song_db=None):
     original = staged / report.get("original_file", "original.ogg")
     mix, sr = read_audio(original)
     stems = {p.stem: fit_length(read_audio(p)[0], len(mix), mix.shape[1]) for p in raw_dir.glob("*.ogg")}
+    if backing:
+        if not report["charted"].get("vocals") or "vocals" not in stems:
+            raise ValueError("this song has no charted vocal stem to split the backing vocals from")
+        whole = stems["vocals"]
+        stems[LEAD], stems[BACKING] = split_backing(whole, sr, raw_dir)
+        stems["vocals"] = stems[LEAD]
     chart_dir = report.get("chart_dir", report["source"])
     files, new = assemble(mix, sr, stems, report["charted"], chart_spans(chart_dir), list(fill), gate_song_db)
     parts = []
@@ -528,6 +631,12 @@ def remix(staged, fill=(), gate_song_db=None):
         parts.append("+".join({"piano": "keys"}.get(s, s) for s in fill) + " from other")
     if gate_song_db is not None:
         parts.append("song gated" + ("" if gate_song_db == -15 else f" {gate_song_db:g} dB"))
+    if backing:
+        parts.append("backing vocals in song")
+        if new["stems"]["vocals"].get("kept"):
+            new["stems"]["vocals"]["reason"] = "lead vocals only; backing vocals moved to song.ogg"
+        new["activity"]["raw/vocals"] = activity(whole, mix, sr)  # the raw file is still the whole vocal stem
+        new["backing_model"] = BACKING_MODEL
     label = ", ".join(parts) or "plain"
     base = report.get("variant_of", report["song"])
     new.update(model=report["model"], seconds=report["seconds"], song=f"{base} [{label}]", variant=label,
@@ -559,10 +668,10 @@ def cmd_split(args):
 def cmd_remix(args):
     """Re-assemble a staged song from its saved raw model outputs (no re-separation)."""
     fill = [s.strip() for s in args.fill.split(",") if s.strip()]
-    if not fill and args.gate_song is None:
-        sys.exit("remix: give --fill and/or --gate-song")
+    if not fill and args.gate_song is None and not args.backing_vocals:
+        sys.exit("remix: give --fill, --gate-song and/or --backing-vocals")
     for staged in map(Path, args.staged):
-        name = remix(staged, fill, args.gate_song)
+        name = remix(staged, fill, args.gate_song, args.backing_vocals)
         print(f"Remixed {name}")
         print_report(read_manifest(staged.parent / name))
 
@@ -624,6 +733,9 @@ def main():
     p.add_argument("--gate-song", type=float, nargs="?", const=-15.0, default=None, metavar="DB",
                    help="gate song.ogg: only sounds within DB of the mix pass (default -15); "
                         "the removed echoes go to the instrument stems")
+    p.add_argument("--backing-vocals", action="store_true",
+                   help="split the vocal stem into lead and backing; vocals.ogg keeps the lead, "
+                        "the backing vocals go to song.ogg")
     for name in ("split", "bench"):
         p = sub.add_parser(name)
         p.add_argument("songs", nargs="+")
