@@ -31,6 +31,7 @@ ALIGN_MODEL_FILE = "hubert-asr-large.pth"
 GENERATED = {"vocals": "vocals_chart", "drums": "drums_chart"}  # generated part -> its report in the manifest
 DRUMS_FLAG = "drums: charted automatically; listen and check them in the chart editor before committing"
 CHART_DIR = "chart"  # inside a staged folder: the generated notes.mid / song.ini
+CACHE_DIR = "doctor-cache"  # inside the staging folder
 MAX_DELAY_MS = 100  # song.ini delay / .chart Offset small enough for vocal notes to ignore
 
 
@@ -228,6 +229,67 @@ def track_pitch(x, dev):
     return np.where(voiced, 69 + 12 * np.log2(np.maximum(f0, 1) / 440), np.nan), voiced, db
 
 
+LEAD_GAP = 30  # frames around the lead in which another voice's pitch is left out
+
+
+def loudness(audio, sr):
+    """Power per 10 ms frame, averaged over 300 ms."""
+    from scipy.ndimage import uniform_filter1d
+    x, hop = audio.mean(axis=1), int(sr * HOP)
+    n = len(x) // hop
+    return uniform_filter1d((x[:n * hop].reshape(n, hop) ** 2).mean(axis=1), 30)
+
+
+def prefer_lead(whole, lead, louder):
+    """track_pitch() of a whole vocal track, following the lead singer where they're the louder voice.
+
+    whole, lead: track_pitch() of the vocal track and of its lead; louder: frames where the lead is at least
+    as loud as the backing vocals. Elsewhere (a choir, or a lead the model took for backing) the whole track is
+    the better guide: on hand-charted songs, always following the split-off lead was worse than never doing so."""
+    from scipy.ndimage import distance_transform_edt
+    n = min(len(whole[0]), len(lead[0]), len(louder))
+    (midi, voiced, db), sung = (a[:n] for a in whole), lead[0][:n]
+    use = lead[1][:n] & louder[:n]
+    out = np.where(use, sung, midi)
+    if use.any():  # between the lead's notes (consonants), don't jump to the other voice
+        dist, i = distance_transform_edt(~use, return_indices=True)
+        out[~use & (dist <= LEAD_GAP) & ~(np.abs(midi - sung[i[0]]) <= 2)] = np.nan
+    return out, voiced | use, db
+
+
+def lead_pitch(audio, sr, dev, cache_dir=None, log=print):
+    """track_pitch() of a vocal track, following the lead singer through harmonies and doubled parts.
+
+    A pitch tracker hears one voice at a time, and in a stacked chorus often picks a lower part than the lead.
+    Splitting off the lead takes about a minute, so the result is kept in cache_dir."""
+    import hashlib
+    x = to_16k_mono(audio, sr)
+    path = Path(cache_dir) / f"lead-pitch-1-{hashlib.sha1(x.tobytes()).hexdigest()[:20]}.npz" if cache_dir else None
+    if path and path.exists():
+        with np.load(path) as z:
+            return z["midi"], z["voiced"], z["db"]
+    log("tracking pitch")
+    whole = track_pitch(x, dev)
+    try:
+        log("finding the lead singer")
+        try:
+            lead = stemsplit.lead_vocals(audio, sr)
+        finally:
+            stemsplit.unload_backing_model()
+        louder = loudness(lead, sr) >= loudness(audio - lead, sr)
+        log("tracking the lead's pitch")
+        midi, voiced, db = prefer_lead(whole, track_pitch(to_16k_mono(lead, sr), dev), louder)
+    except Exception as e:  # e.g. the model couldn't be downloaded
+        log(f"couldn't split off the lead singer, using the whole vocal track ({e})")
+        return whole
+    if path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp.npz")
+        np.savez_compressed(tmp, midi=midi, voiced=voiced, db=db)
+        tmp.replace(path)
+    return midi, voiced, db
+
+
 def voiced_end(voiced, a, limit, max_gap=6):
     """Last frame of the voiced run starting at frame a (gaps under 60 ms bridged), capped at limit."""
     gap = 0
@@ -263,6 +325,21 @@ OUT_OF_KEY = 0.35  # a note outside the key must fit this much better (semitones
 END_DROP = 8  # dB under a note's loudest part where it ends
 SLIDE_FROM = 0.25  # shortest syllable (s) that can slide
 SLIDE_STEP, SLIDE_HOLD = 1.2, 8  # pitch change (semitones) that starts a slide note, and frames it must last
+
+
+def fix_octaves(events):
+    """Move notes that are an octave away from the notes around them (a tracking error) back in line.
+
+    Compared with the neighbours, not the whole song: a chorus may well be an octave above the verses."""
+    pitches = [e[2] for e in events]
+    for i, e in enumerate(events):
+        near = pitches[max(0, i - 4):i] + pitches[i + 1:i + 5]
+        if near:
+            med = np.median(near)
+            for shift in (-12, 12):
+                if abs(e[2] - med) > 8 and abs(e[2] + shift - med) <= 2:
+                    e[2] += shift
+                    break
 
 
 def syllable_notes(aligned, midi, voiced, db):
@@ -305,7 +382,7 @@ def syllable_notes(aligned, midi, voiced, db):
                     end -= 1
         n["end"] = max(n["start"] + 0.05, min(end * HOP, nxt - 0.03, n["start"] + 5.0))
 
-    events, pitched, last_pitch = [], [], 60
+    events, last_pitch = [], 60
     for n in notes:
         a, b = n["start"], n["end"]
         seg = midi[int(a / HOP):int(b / HOP)]
@@ -340,24 +417,19 @@ def syllable_notes(aligned, midi, voiced, db):
             s = a if k == 0 else a + x0 * HOP
             e = b if k == len(merged) - 1 else a + merged[k + 1][0] * HOP
             events.append([s, e, pitch, n["text"] if k == 0 else "+", n["line"]])
-            pitched.append(pitch)
         last_pitch = merged[-1][2]
 
-    if events:  # octave errors: pull stray notes towards the singer's usual range
-        med = np.median(pitched or [60])
-        for e in events:
-            while e[2] - med > 9:
-                e[2] -= 12
-            while med - e[2] > 9:
-                e[2] += 12
-            e[2] = int(min(VOCAL_RANGE[1], max(VOCAL_RANGE[0], e[2])))
+    fix_octaves(events)
+    for e in events:
+        e[2] = int(min(VOCAL_RANGE[1], max(VOCAL_RANGE[0], e[2])))
     return events
 
 
-def chart_window(x, lines, start, end):
+def chart_window(x, lines, start, end, pitch):
     """Time and pitch given syllables again from the 16 kHz vocals between start and end seconds.
 
-    lines: per phrase, its words, each a list of syllables as charted. Returns syllable_notes()'s events
+    lines: per phrase, its words, each a list of syllables as charted. pitch: lead_pitch() of the whole
+    song, for its key and tuning. Returns syllable_notes()'s events
     in seconds from the start of the song, with the phrase's index in lines."""
     dev = device()
     a, b = int(start * SR), int(end * SR)
@@ -367,7 +439,7 @@ def chart_window(x, lines, start, end):
     for line, charted in zip(aligned, lines):
         for w, sy in zip(line, charted):
             w["syllables"] = sy
-    midi, voiced, db = track_pitch(x, dev)  # the whole song, for its key and tuning
+    midi, voiced, db = pitch
     shift = round(start / HOP) * HOP
     for line in aligned:
         for w in line:
@@ -543,7 +615,7 @@ def sung_without_lyrics(voiced, spans):
     return [[round(a, 1), round(b, 1)] for a, b in merged if b - a >= 1]
 
 
-def chart(vocal_audio, sr, lyrics, chart_src, out_dir, log=print, credit=None):
+def chart(vocal_audio, sr, lyrics, chart_src, out_dir, log=print, credit=None, cache_dir=None):
     """Write out_dir/notes.mid (chart_src's chart plus PART VOCALS) and song.ini. Returns a report.
 
     A notes.chart is converted to notes.mid; song.ini gains any settings the conversion needs."""
@@ -556,8 +628,7 @@ def chart(vocal_audio, sr, lyrics, chart_src, out_dir, log=print, credit=None):
     x = to_16k_mono(vocal_audio, sr)
     log("aligning lyrics")
     aligned = align(x, lines, dev)
-    log("tracking pitch")
-    midi, voiced, db = track_pitch(x, dev)
+    midi, voiced, db = lead_pitch(vocal_audio, sr, dev, cache_dir, log)
     events = syllable_notes(aligned, midi, voiced, db)
 
     grid = mid.ticks_per_beat // GRID_DIVISION
@@ -630,7 +701,8 @@ def add_vocals(staged, lyrics, log=print, credit=None):
     if not vocal_path.exists():
         raise ValueError("the model produced no vocal track for this song")
     audio, sr = stemsplit.read_audio(vocal_path)
-    report = chart(audio, sr, lyrics, current_chart(staged, m), staged / CHART_DIR, log, credit)
+    report = chart(audio, sr, lyrics, current_chart(staged, m), staged / CHART_DIR, log, credit,
+                   staged.parent / CACHE_DIR)
     log("re-assembling the split with vocals")
     return add_part(staged, m, "vocals", report)
 
@@ -719,7 +791,7 @@ def stage_committed(song_dir, staged, lyrics, source=None, original=None, log=pr
     staged.mkdir(parents=True)
     try:
         audio, sr = stemsplit.read_audio(vocal_path)
-        report = chart(audio, sr, lyrics, song_dir, staged / CHART_DIR, log, credit)
+        report = chart(audio, sr, lyrics, song_dir, staged / CHART_DIR, log, credit, staged.parent / CACHE_DIR)
         report["source_sha1"] = _sha1(song_dir / report["source_file"])
         log("preparing the review")
         parts = {p: stemsplit.read_audio(p) for ps in tracks.values() for p in ps}
