@@ -1,6 +1,6 @@
 """Chart lead vocals (PART VOCALS) from pasted lyrics and the separated vocal stem.
 
-  lyrics -> forced alignment (torchaudio's MMS aligner) -> a time for every word and letter
+  lyrics -> forced alignment (torchaudio's HuBERT Large English model) -> a time for every word and letter
   vocal stem -> pitch track (CREPE) -> one note per syllable, slides where the pitch moves
   notes -> snapped to the chart's own tempo map and written into a copy of notes.mid
   (a notes.chart is converted to notes.mid first: a .chart has no way to store pitched vocals)
@@ -26,7 +26,8 @@ HOP = 0.01  # pitch frames
 GRID_DIVISION = 8  # snap notes to 1/32 (ticks per beat / 8)
 VOCAL_RANGE = (36, 84)  # pitches YARG / Rock Band accept for vocal notes
 PHRASE_NOTE, OVERDRIVE_NOTE = 105, 116
-ALIGN_MODEL_FILE = "mms-fa-model.pt"
+ALIGN_BUNDLE = "HUBERT_ASR_LARGE"  # beat MMS_FA (same size) on hand-charted songs, most on held "ooh"s
+ALIGN_MODEL_FILE = "hubert-asr-large.pth"
 CHART_DIR = "chart"  # inside a staged folder: the generated notes.mid / song.ini
 MAX_DELAY_MS = 100  # song.ini delay / .chart Offset small enough for vocal notes to ignore
 
@@ -38,7 +39,7 @@ def available():
         for name in ("pyphen", "torchcrepe", "torchaudio.pipelines", "torchaudio.functional"):
             importlib.import_module(name)
         import torchaudio
-        getattr(torchaudio.pipelines, "MMS_FA")
+        getattr(torchaudio.pipelines, ALIGN_BUNDLE)
         getattr(torchaudio.functional, "forced_align")
     except (ImportError, AttributeError) as e:
         return False, f"vocal charting needs packages this setup doesn't have ({e}); run the launcher again to update"
@@ -127,14 +128,19 @@ def to_16k_mono(audio, sr):
 
 def align(x, lines, dev):
     """Force-align lyric lines to 16 kHz vocal audio. Returns per line: [{word, start, end, chars, score}]."""
+    return align_emissions(*emissions(x, dev), lines)
+
+
+def emissions(x, dev):
+    """(log-probabilities per frame and label, frames per second, {label: index}) for 16 kHz audio."""
     import torch
     import torchaudio
-    import torchaudio.functional as F
 
-    bundle = torchaudio.pipelines.MMS_FA
-    model = bundle.get_model(with_star=True, dl_kwargs={"model_dir": str(stemsplit.MODELS_DIR),
-                                                       "file_name": ALIGN_MODEL_FILE}).to(dev).eval()
-    dic = {c: i for i, c in enumerate(bundle.get_labels(star="*"))}
+    bundle = getattr(torchaudio.pipelines, ALIGN_BUNDLE)
+    model = bundle.get_model(dl_kwargs={"model_dir": str(stemsplit.MODELS_DIR),
+                                        "file_name": ALIGN_MODEL_FILE}).to(dev).eval()
+    # Upper-case letters, "'" and "|" (between words), plus a "*" wildcard column added below.
+    dic = {c: i for i, c in enumerate(bundle.get_labels() + ("*",))}
     chunk, ctx = 20 * SR, 2 * SR  # 20 s windows with 2 s of context either side
     ems = []
     with torch.inference_mode():
@@ -146,14 +152,24 @@ def align(x, lines, dev):
             ems.append(e[0, i0:i0 + int(round(min(chunk, len(x) - s) / SR * fps))].float().cpu())
     del model
     em = torch.log_softmax(torch.cat(ems), dim=-1)
+    em = torch.cat([em, torch.zeros(len(em), 1)], dim=1)  # "*" matches anything at no cost
     fps = em.shape[0] / (len(x) / SR)
+    return em, fps, dic
+
+
+def align_emissions(em, fps, dic, lines):
+    """align() from emissions(): the most likely place for every letter of the lyrics."""
+    import torch
+    import torchaudio.functional as F
 
     tokens, owner = [], []  # a "*" token between lines soaks up ad-libs and backing vocals
     for li, words in enumerate(lines):
         tokens.append(dic["*"]); owner.append(None)
         for wi, w in enumerate(words):
+            if wi:
+                tokens.append(dic["|"]); owner.append(None)
             for c in letters(w):
-                tokens.append(dic[c]); owner.append((li, wi))
+                tokens.append(dic[c.upper()]); owner.append((li, wi))
     tokens.append(dic["*"]); owner.append(None)
     if len(tokens) * 2 > em.shape[0]:
         raise ValueError("the lyrics are far longer than the song: are they for this song?")
