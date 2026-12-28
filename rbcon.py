@@ -1,5 +1,8 @@
 """Read Rock Band CON packages (Xbox 360 STFS) and turn single-mix ones into song folders.
 
+An extracted CON (a folder holding songs/songs.dta, songs/<name>/<name>.mogg and .mid, the
+layout YARG also plays) is read the same way: see FolderPackage.
+
 Only packages whose audio (.mogg) is unencrypted are used. Encrypted audio is never
 decrypted: those packages are reported and skipped. Packages whose instrument tracks
 already contain audio are skipped too, since they already have separate stems.
@@ -101,6 +104,41 @@ class Package:
         return bytes(out[:e["size"]])
 
 
+class _NoCaseKeys(dict):
+    """File names as keys, looked up ignoring case (songs.dta and the files often disagree)."""
+
+    def __contains__(self, key):
+        return super().__contains__(key.lower())
+
+    def __getitem__(self, key):
+        return super().__getitem__(key.lower())
+
+
+class FolderPackage:
+    """An extracted CON: the folder that holds songs/songs.dta, read like a Package."""
+
+    def __init__(self, path):
+        self.root = Path(path)
+        if not is_rb_folder(self.root):
+            raise ValueError("no songs/songs.dta in this folder")
+        self.files = _NoCaseKeys((p.relative_to(self.root).as_posix().lower(), p)
+                                 for p in self.root.rglob("*") if p.is_file())
+
+    def read(self, path):
+        return self.files[path].read_bytes()
+
+
+def is_rb_folder(path):
+    """True for an extracted CON folder (it holds songs/songs.dta)."""
+    songs = Path(path) / "songs"
+    return songs.is_dir() and any(p.name.lower() == "songs.dta" and p.is_file() for p in songs.iterdir())
+
+
+def open_package(path):
+    """A CON file as a Package, an extracted CON folder as a FolderPackage."""
+    return FolderPackage(path) if Path(path).is_dir() else Package(path)
+
+
 # ---------------------------------------------------------------- songs.dta
 
 def parse_dta(text):
@@ -188,7 +226,7 @@ def inspect(path):
     """Classify a CON package. Returns a dict with "status":
     convertible | encrypted | multitrack | pack | unsupported (with "reason")."""
     try:
-        pkg = Package(path)
+        pkg = open_package(path)
         raw_dta = pkg.read("songs/songs.dta")
     except Exception as e:
         return {"status": "unsupported", "reason": f"could not read package ({e})"}
@@ -297,7 +335,7 @@ def extract(path, dest):
     info = inspect(path)
     if info["status"] != "convertible":
         raise ValueError(f"{Path(path).name}: {info['reason']}")
-    pkg = Package(path)
+    pkg = open_package(path)
     raw_dta = pkg.read("songs/songs.dta")
     text = raw_dta.decode("utf-8" if b"utf8" in raw_dta else "latin1", errors="replace")
     song = dta_songs(parse_dta(text))[0]

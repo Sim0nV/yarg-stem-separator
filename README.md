@@ -31,6 +31,7 @@ See [Songs with no vocals charted](#songs-with-no-vocals-charted). This also wor
   graphics card (see [Hardware](#hardware)); any PC can use the slower CPU-only mode.
 - Works with song folders whose audio is `song.ogg`, `song.opus`, `song.mp3` or `song.wav`.
   New tracks are always written as `.ogg`. Most testing has been on `.ogg` songs.
+  `.sng` packages holding one such file (and no stems) are found by the scan too.
 - Rock Band CON packages are supported when they hold a single song whose audio is
   **unencrypted** and is one full mix in the backing track (common for customs that
   aren't multitrack). Encrypted CON audio is never decrypted; those, multi-song packs and
@@ -39,14 +40,18 @@ See [Songs with no vocals charted](#songs-with-no-vocals-charted). This also wor
 
 ## CON packages
 
-The scan recognises CON files by their header (any file name). A usable one is staged
+The scan recognises CON files by their header (any file name), and extracted CONs: a
+folder holding `songs/songs.dta` with the `.mogg` and `.mid` beside it (the layout YARG
+also plays, often under a `_YARG` folder). These are handled exactly like a CON file; when
+the new `Artist - Title` folder has the extracted folder's own name, it takes its place,
+and undo puts the extracted folder back. A usable one is staged
 like any other song: the backing audio, chart (`notes.mid`), a `song.ini` built from its
 `songs.dta` and the album art are extracted into `staging/_con/`. Nothing changes in the
 library until you commit. Then:
 
 - a folder `Artist - Title` is created next to the CON with the stems, chart, `song.ini`
   and `album.png`;
-- the CON file is moved to `con-backups/` (next to `staging/`, outside your library) so
+- the CON file (or extracted folder) is moved to `con-backups/` (next to `staging/`, outside your library) so
   YARG doesn't list the song twice;
 - **Undo** moves the CON back and removes the files the conversion created.
 
