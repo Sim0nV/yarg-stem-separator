@@ -513,6 +513,36 @@ class ChartSource:
             write_song_ini(out_dir / "song.ini", out_dir / "song.ini", self.extra, credit, ratings)
 
 
+def unsure_line(words, voiced):
+    """True when an aligned line (from align()) should be checked: its words were hard to hear, or little is sung there."""
+    frames = np.zeros(len(voiced), bool)
+    for w in words:
+        frames[int(w["start"] / HOP):int(w["end"] / HOP) + 1] = True
+    return bool(np.mean([w["score"] for w in words]) < 0.15 or not frames.any() or voiced[frames].mean() < 0.6)
+
+
+def sung_without_lyrics(voiced, spans):
+    """[[start s, end s]] of singing at least a second long and half a second away from any of spans (seconds)."""
+    covered = np.zeros(len(voiced), bool)
+    for a, b in spans:
+        covered[max(0, int(a / HOP) - 50):max(0, int(b / HOP) + 50)] = True
+    runs, run = [], None  # gaps under a second are bridged below
+    for i, v in enumerate(np.append(voiced & ~covered, False)):
+        if v and run is None:
+            run = i
+        elif not v and run is not None:
+            if i - run >= 20:
+                runs.append([run * HOP, i * HOP])
+            run = None
+    merged = []
+    for a, b in runs:
+        if merged and a - merged[-1][1] < 1:
+            merged[-1][1] = b
+        else:
+            merged.append([a, b])
+    return [[round(a, 1), round(b, 1)] for a, b in merged if b - a >= 1]
+
+
 def chart(vocal_audio, sr, lyrics, chart_src, out_dir, log=print, credit=None):
     """Write out_dir/notes.mid (chart_src's chart plus PART VOCALS) and song.ini. Returns a report.
 
@@ -538,37 +568,13 @@ def chart(vocal_audio, sr, lyrics, chart_src, out_dir, log=print, credit=None):
     source.save(out_dir, {"diff_vocals": 2}, credit)
 
     # Where to look first when checking: lines the aligner was unsure of, and singing with no lyrics.
-    unsure = []
-    for words in aligned:
-        frames = np.zeros(len(voiced), bool)
-        for w in words:
-            frames[int(w["start"] / HOP):int(w["end"] / HOP) + 1] = True
-        score, sung = np.mean([w["score"] for w in words]), voiced[frames].mean() if frames.any() else 0
-        if score < 0.15 or sung < 0.6:
-            unsure.append({"time": round(words[0]["start"], 1), "text": " ".join(w["word"] for w in words)})
-    covered = np.zeros(len(voiced), bool)
-    for words in aligned:
-        for w in words:
-            covered[max(0, int(w["start"] / HOP) - 50):int(w["end"] / HOP) + 50] = True
-    runs, run = [], None  # sung stretches away from any lyric, gaps under a second bridged
-    for i, v in enumerate(np.append(voiced & ~covered, False)):
-        if v and run is None:
-            run = i
-        elif not v and run is not None:
-            if i - run >= 20:
-                runs.append([run * HOP, i * HOP])
-            run = None
-    merged = []
-    for a, b in runs:
-        if merged and a - merged[-1][1] < 1:
-            merged[-1][1] = b
-        else:
-            merged.append([a, b])
-    merged = [[round(a, 1), round(b, 1)] for a, b in merged if b - a >= 1]
+    unsure = [{"time": round(words[0]["start"], 1), "text": " ".join(w["word"] for w in words)}
+              for words in aligned if unsure_line(words, voiced)]
+    uncharted = sung_without_lyrics(voiced, [(w["start"], w["end"]) for words in aligned for w in words])
     return {"lyrics": lyrics, "notes": len(notes), "phrases": phrases, "lines": len(lines),
             "source_file": source.name, "ini_added": source.extra,
             "pitch_range": [min(n[2] for n in notes), max(n[2] for n in notes)],
-            "unsure": unsure, "uncharted": merged, "notes_text": notes_text}
+            "unsure": unsure, "uncharted": uncharted, "notes_text": notes_text}
 
 
 # ---------------------------------------------------------------- staged songs

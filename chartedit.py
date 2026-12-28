@@ -193,9 +193,16 @@ def load(staging, name):
             "staged": bool(target.staged), "source": target.source, "tpb": mid.ticks_per_beat, "tempos": tempos,
             "time_signatures": sigs, "end_tick": end, "duration": chartdoctor.seconds(end, tempos, mid.ticks_per_beat),
             "delay": delay / 1000, "parts": parts, "version": target.version(),
-            "tracks": list(target.tracks()), "generated": library._chart_parts(m) if m else [],
+            "charted_here": _charted_here(target), "tracks": list(target.tracks()), "generated": library._chart_parts(m) if m else [],
             "has_backup": (target.dir / ("notes.mid" + SUFFIX)).exists(),
             "harmonies": any(t.name.strip().upper().startswith("HARM") and len(t) > 10 for t in mid.tracks)}
+
+
+def _charted_here(target):
+    """True when the vocals were charted from pasted lyrics here."""
+    if target.staged:
+        return bool(target.manifest.get("vocals_chart"))
+    return bool((library.load_state(target.staging)["songs"].get(target.source or "") or {}).get("lyrics"))
 
 
 def audio_file(staging, name, track):
@@ -491,6 +498,96 @@ def analysis(staging, name, part, cache_dir, log=print):
     return path
 
 
+def _words(line):
+    """The words of a phrase's lyrics as charted ("hang-", "in'", "+", ...), each [(syllable, as written)]:
+    without slides, marks such as "#" for speech, and words with nothing to listen for."""
+    import vocals
+    out, parts = [], []
+    for x in (str(x).strip() for x in line):
+        s = re.sub(r"[#^*%$/_\xa7]", "", x)
+        if not s or s.startswith("+"):
+            continue
+        parts.append((s, x))
+        if not s.endswith(("-", "=")):
+            out.append(parts)
+            parts = []
+    if parts:
+        out.append(parts)
+    return [w for w in out if vocals.letters("".join(s for s, _ in w))]
+
+
+def _check_path(target, cache_dir):
+    """Where a song's areas to check are kept: by its vocal track, so they outlast edits to the chart."""
+    path = target.tracks().get("vocals")
+    if path is None:
+        return None
+    # Not by path or date: a .sng is unpacked again after each save.
+    key = [target.name, path.name, path.stat().st_size]
+    return Path(cache_dir) / f"check-vocals-{hashlib.sha1(json.dumps(key).encode()).hexdigest()[:20]}.json"
+
+
+def _write_check(path, areas):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(areas), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def saved_check(staging, name, cache_dir):
+    """What find_check() found last time, with what's been ticked off since; None if it hasn't run."""
+    path = _check_path(Target(staging, name), cache_dir)
+    return json.loads(path.read_text(encoding="utf-8")) if path and path.exists() else None
+
+
+def tick_check(staging, name, cache_dir, index, done):
+    """Mark an area to check as checked, or not."""
+    path = _check_path(Target(staging, name), cache_dir)
+    areas = json.loads(path.read_text(encoding="utf-8")) if path and path.exists() else []
+    if not 0 <= index < len(areas):
+        raise ValueError("that list has changed; open the song again")
+    areas[index]["done"] = bool(done)
+    _write_check(path, areas)
+
+
+def find_check(staging, name, cache_dir, log=print):
+    """Listen to the vocal track for areas of the charted vocals worth checking:
+    [{"a", "b" (seconds of audio), "kind", "text", "done"}], kind "unsure" (a phrase whose words were hard
+    to hear there) or "uncharted" (singing with no notes)."""
+    import vocals
+    ok, why = vocals.available()
+    if not ok:
+        raise ValueError(why)
+    target = Target(staging, name)
+    path = target.tracks().get("vocals")
+    if path is None:
+        raise ValueError("there's no separate vocal track to listen to")
+    song = load(staging, name)
+    part = song["parts"].get("vocals")
+    if not part:
+        raise ValueError("this song has no vocals charted")
+    sec = lambda t: chartdoctor.seconds(t, song["tempos"], song["tpb"]) + song["delay"]  # noqa: E731
+    spans, lines = [], []
+    for a, b in part["phrases"]:
+        notes = [n for n in part["notes"] if a <= n[0] < b]
+        words = ["".join(s.rstrip("-=") for s, _ in w) for w in _words([n[3] for n in notes])]
+        if words:
+            lines.append(words)
+            spans.append((sec(notes[0][0]), sec(notes[-1][1])))
+    x = vocals.to_16k_mono(*stemsplit.read_audio(path))
+    dev = vocals.device()
+    log("listening for the words")
+    aligned = vocals.align(x, lines, dev) if lines else []
+    log("listening for singing with no notes")
+    _, voiced, _ = vocals.track_pitch(x, dev)
+    areas = [{"a": round(a, 2), "b": round(b, 2), "kind": "unsure", "text": " ".join(words)}
+             for (a, b), words, heard in zip(spans, lines, aligned) if vocals.unsure_line(heard, voiced)]
+    areas += [{"a": a, "b": b, "kind": "uncharted", "text": ""}
+              for a, b in vocals.sung_without_lyrics(voiced, [(sec(n[0]), sec(n[1])) for n in part["notes"]])]
+    areas = [{**x, "done": False} for x in sorted(areas, key=lambda x: x["a"])]
+    _write_check(_check_path(target, cache_dir), areas)
+    return areas
+
+
 def retime(staging, name, lines, start, end, log=print):
     """Phrases of sung syllables timed (and pitched) again from the vocal track between start and end
     seconds. lines: per phrase, its lyrics as charted ("hang-", "in'", "+", ...).
@@ -503,22 +600,9 @@ def retime(staging, name, lines, start, end, log=print):
     path = target.tracks().get("vocals")
     if path is None:
         raise ValueError("there's no separate vocal track to listen to")
-    words, charted = [], []  # charted: each syllable to time, exactly as written (with "#" for spoken etc.)
-    for line in lines:
-        out, parts = [], []
-        for x in (str(x).strip() for x in line):
-            s = re.sub(r"[#^*%$/_\xa7]", "", x)
-            if not s or s.startswith("+"):
-                continue
-            parts.append((s, x))
-            if not s.endswith(("-", "=")):
-                out.append(parts)
-                parts = []
-        if parts:
-            out.append(parts)
-        out = [w for w in out if vocals.letters("".join(s for s, _ in w))]
-        words.append([[s for s, _ in w] for w in out])
-        charted += [x for w in out for _, x in w]
+    found = [_words(line) for line in lines]
+    words = [[[s for s, _ in w] for w in line] for line in found]
+    charted = [x for line in found for w in line for _, x in w]  # each syllable to time, exactly as written
     if not any(words):
         raise ValueError("these phrases have no words to listen for")
     audio, sr = stemsplit.read_audio(path)

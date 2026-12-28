@@ -335,6 +335,16 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 raise ValueError("unknown part")
             return {"job": start_job(lambda job: chartedit.analysis(
                 self.staging, target, part, cache, log=lambda step: job.update(step=step)).name)}
+        if action == "check":  # areas of the vocals to check: the ones found before, else (or again) a job to find them
+            cache = self.staging / "doctor-cache"
+            found = None if body.get("again") else chartedit.saved_check(self.staging, target, cache)
+            if found is not None or body.get("saved_only"):
+                return {"areas": found}
+            return {"job": start_job(lambda job: json.dumps(chartedit.find_check(
+                self.staging, target, cache, log=lambda step: job.update(step=step))))}
+        if action == "checked":
+            chartedit.tick_check(self.staging, target, self.staging / "doctor-cache", int(body.get("index", -1)), body.get("done"))
+            return {"ok": True}
         if action == "retime":
             lines, a, b = body.get("lines") or [], float(body.get("from") or 0), float(body.get("to") or 0)
             return {"job": start_job(lambda job: json.dumps(chartedit.retime(
