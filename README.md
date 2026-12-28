@@ -226,7 +226,11 @@ If it isn't, paste the lyrics and press **Chart vocals**:
   pitch that's sung, and the notes are snapped to the chart's own tempo map as a new
   `PART VOCALS` track (one phrase per lyric line). The split is then rebuilt with
   `vocals.ogg` split out, so you can check the charted notes against the singing on the
-  vocals timeline. Nothing is separated again; it takes about half a minute on a GPU.
+  vocals timeline. It takes about two minutes on a GPU.
+- Where several voices sing at once, notes follow the lead singer: the lead is split off with the
+  backing-vocals model (a one-time 1.7 GB download if you haven't used it yet) and followed wherever
+  it's at least as loud as the other voices. Without that model the whole vocal track is used, and
+  harmonised choruses may be charted at a lower part's pitch.
 - Paste one sung line per line. Labels like `[Chorus]` are ignored; words in
   (parentheses) are treated as backing vocals and left out; write repeats out in full.
 - The page lists lines worth checking and stretches of singing with no lyrics (backing
@@ -292,7 +296,7 @@ it is for drums, the sung pitch for vocals.
   made again from Expert. Drag over bars to set overdrive and fills.
 - **Vocals:** drag notes to another pitch or time and their ends to change the length; split and join
   notes; type a lyric on any note; split, join and add overdrive to phrases.
-- **Lyrics out of sync?** **Time phrase from the singing** lines the selected phrases up with the vocal
+- **Lyrics out of sync?** **Time phrase from the singing** (the first time in a song takes a minute or so longer) lines the selected phrases up with the vocal
   track again, **Tap in syllables** lets you press T on each one as it plays, and **Line up with the
   audio** moves the selection, everything after a point, or the whole part by milliseconds.
 - **Worth checking** lists, and marks in orange, the phrases whose words were hard to hear where they're

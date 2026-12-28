@@ -348,7 +348,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         if action == "retime":
             lines, a, b = body.get("lines") or [], float(body.get("from") or 0), float(body.get("to") or 0)
             return {"job": start_job(lambda job: json.dumps(chartedit.retime(
-                self.staging, target, lines, a, b, log=lambda step: job.update(step=step))))}
+                self.staging, target, lines, a, b, self.staging / "doctor-cache", log=lambda step: job.update(step=step))))}
         raise ValueError("unknown action")
 
     def doctor_song(self, song):

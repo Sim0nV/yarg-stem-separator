@@ -462,7 +462,8 @@ def analysis(staging, name, part, cache_dir, log=print):
     if not files:
         raise ValueError(f"there's no separate {part} track to listen to")
     stat = [(str(f), f.stat().st_size, f.stat().st_mtime_ns) for f in files]
-    path = Path(cache_dir) / f"edit-{part}-{hashlib.sha1(json.dumps([3, *stat]).encode()).hexdigest()[:20]}.json"
+    ours = part == "vocals" and len(files) == 1 and _charted_here(target)  # drawn from what the notes were made from
+    path = Path(cache_dir) / f"edit-{part}-{hashlib.sha1(json.dumps([4 if ours else 3, *stat]).encode()).hexdigest()[:20]}.json"
     if path.exists():
         return path
     import librosa
@@ -471,13 +472,17 @@ def analysis(staging, name, part, cache_dir, log=print):
     x, sr = None, None
     for f in files:
         a, sr = stemsplit.read_audio(f)
+        audio = a
         a = a.mean(axis=1)
         n = max(len(a), 0 if x is None else len(x))
         x = np.pad(a, (0, n - len(a))) + (0 if x is None else np.pad(x, (0, n - len(x))))
     if part == "vocals":
         x16 = vocals.to_16k_mono(x[:, None], sr)
-        log("tracking the pitch")
-        midi, _, _ = vocals.track_pitch(x16, vocals.device())
+        if ours:
+            midi, _, _ = vocals.lead_pitch(audio, sr, vocals.device(), cache_dir, log)
+        else:
+            log("tracking the pitch")
+            midi, _, _ = vocals.track_pitch(x16, vocals.device())
         midi = midi - vocals.song_tuning(midi)  # so in-tune singing sits on the note lines
         rms = librosa.feature.rms(y=x16, frame_length=1024, hop_length=160, center=True)[0]
         out = {"pitch": [None if np.isnan(p) else round(float(p), 1) for p in midi]}
@@ -588,7 +593,7 @@ def find_check(staging, name, cache_dir, log=print):
     return areas
 
 
-def retime(staging, name, lines, start, end, log=print):
+def retime(staging, name, lines, start, end, cache_dir, log=print):
     """Phrases of sung syllables timed (and pitched) again from the vocal track between start and end
     seconds. lines: per phrase, its lyrics as charted ("hang-", "in'", "+", ...).
     Returns {"notes": [[start tick, end tick, pitch, lyric, phrase index]]}."""
@@ -609,10 +614,11 @@ def retime(staging, name, lines, start, end, log=print):
     start, end = max(0.0, start), min(end, len(audio) / sr)
     if end - start < 0.5:
         raise ValueError("there's no room for these phrases there")
+    pitch = vocals.lead_pitch(audio, sr, vocals.device(), cache_dir, log)
     log("listening")
     x = vocals.to_16k_mono(audio, sr)
     events, spoken, k = [], False, 0
-    for e in vocals.chart_window(x, words, start, end):
+    for e in vocals.chart_window(x, words, start, end, pitch):
         if e[3] != "+":
             e[3], k = charted[k], k + 1
             spoken = "#" in e[3] or "^" in e[3]
