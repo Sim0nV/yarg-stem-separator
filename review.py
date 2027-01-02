@@ -102,12 +102,14 @@ def vocals_available():
 
 
 def check_vocals_in_background(staging):
-    """Look for committed songs with no vocals charted (slow the first time; see library)."""
+    """Look for committed songs with no vocals charted (slow the first time; see library), and list
+    the ones that possibly have backing vocals from their saved scores."""
     def run():
-        try:
-            library.check_committed_vocals(staging)
-        except Exception:
-            traceback.print_exc()
+        for work in (library.refresh_backing_verdicts, library.check_committed_vocals):
+            try:
+                work(staging)
+            except Exception:
+                traceback.print_exc()
     threading.Thread(target=run, daemon=True).start()
 
 

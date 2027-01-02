@@ -206,6 +206,12 @@ of each third of the song; about 10 seconds per song on a GPU) and lists the son
 have backing vocals as well as the lead. Nothing in your song folders changes. It can be
 stopped and carried on later, and only looks at a song again if its vocals.ogg changes.
 
+Songs that only just miss being likely (backing vocals 10 to 13 dB below the whole vocal track) are
+listed as **Possibly have backing vocals**, the ones with a second harmony part in their chart first. The
+check only hears the loudest parts, where the lead can drown out the backing vocals. Open one and choose
+**Prepare for review** to listen; they aren't prepared with the likely ones. Songs whose backing vocals
+were already moved aren't listed.
+
 **Prepare N likely songs for review** then splits each of those songs' vocals.ogg (about 30
 seconds per song) into staging, without touching the song folders. They appear under
 *Backing vocals to review* on the left: listen (solo Vocals for the lead; under Raw model
