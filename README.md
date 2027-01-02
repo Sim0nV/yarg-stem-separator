@@ -354,11 +354,18 @@ it says what can be done:
   Its chart may have no vocals; then the review page offers to chart them, as above.
 - **Has its own stems, including `vocals.ogg`, but no vocal part** (e.g. a multitrack song
   whose chart has the words but no vocal notes): **Chart its vocals…** charts them from that
-  `vocals.ogg`. The stems are never changed or split again; committing writes only
+  `vocals.ogg`. Charting never changes the stems; committing writes only
   `notes.mid` and `song.ini`, keeping the originals as `.orig`, and records that in
   `stemsplit-vocals.json`, so **Remove the charted vocals** puts the folder back as it was.
-  These songs are listed under "Opened folders: vocals to chart", and under "Opened folders: done"
+  These songs are listed under "Opened folders", and under "Opened folders: done"
   once committed. **Remove from this list** takes one off the list without changing the song.
+- **Has its own stems, including `vocals.ogg` and `song.ogg`** (a multitrack song): **Split lead and
+  backing vocals…** opens the song's page, where **Prepare for review** splits `vocals.ogg` into lead
+  and backing vocals. You can listen, edit which parts are which, and commit, as for
+  [committed songs](#backing-vocals-in-committed-songs). Only `vocals.ogg` and `song.ogg` change. The
+  originals are kept as `.prebacking`, and **Put the backing vocals back** restores them. Not available for
+  `.sng` packages, multitrack CON files that haven't been turned into a song folder, or songs charted by
+  Harmonix or Neversoft.
 - **Already split and charted**: you can do either part again.
   - **Split the stems again** (songs split and committed here) splits the original audio
     (`song.ogg.orig`) again and puts it under "Ready to review". Committing the new split
@@ -370,8 +377,8 @@ it says what can be done:
     Committing replaces the vocal part; the song's own chart stays kept as `.orig`, so
     **Remove the charted vocals** still puts it back.
 
-  Songs that came with their own stems can only have their vocals charted again: there's no
-  split of this program's to redo. Both buttons are also on the song's page.
+  Songs that came with their own stems can't be split again: there's no split of this program's
+  to redo. Both buttons are also on the song's page.
 
 The lyrics box starts with the chart's own lyrics when it has some: lyric events in a
 `notes.chart`, or in a `notes.mid` whose vocal track has the words but no notes.
