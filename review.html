@@ -348,7 +348,8 @@ function renderEntry(source, e) {
 // ------------------------------------------------------------------ backing vocals in committed songs
 function backingNote(e) {
   const b = e.backing || {};
-  return b.moved ? " · backing vocals in song.ogg" : b.verdict === "likely" ? ` · <span class="warn">backing vocals?</span>` : "";
+  return b.moved ? " · backing vocals in song.ogg" : b.verdict === "likely" ? ` · <span class="warn">backing vocals?</span>`
+    : b.verdict === "possible" ? " · possibly backing vocals" : "";
 }
 
 function backingCard(e, source) {
@@ -373,6 +374,9 @@ function backingCard(e, source) {
   const found = b.verdict === "likely"
     ? `<p class="warn" style="margin:4px 0 8px">vocals.ogg probably has backing vocals: in the loudest sung parts they're about
          ${esc(String(-b.backing_db))} dB below the whole vocal track${b.backing_share ? `, and close to the lead in ${Math.round(b.backing_share * 100)}% of those seconds` : ""}.</p>`
+    : b.verdict === "possible" ? `<p style="margin:4px 0 8px">vocals.ogg possibly has backing vocals: the check only just missed calling it likely
+         (about ${esc(String(-b.backing_db))} dB below the whole vocal track in the loudest sung parts)${b.harmony ? `, and the chart has a second harmony part (${b.harmony} notes)` : ""}.
+         Prepare it for review to hear what would move.</p>`
     : b.verdict ? `<p class="note" style="margin:4px 0 8px">The check found little backing vocals in vocals.ogg (about ${esc(String(-b.backing_db))} dB below the whole vocal track).</p>`
     : `<p class="note" style="margin:4px 0 8px">Not checked for backing vocals yet (Library &amp; splitting → Backing vocals).</p>`;
   if (prepared) return `<div class="card"><b>Backing vocals</b>${found}
@@ -428,6 +432,8 @@ function renderBackingScan() {
   const checked = committed.filter(([, e]) => e.backing?.verdict || e.backing?.moved);
   const likely = committed.filter(([, e]) => e.backing?.verdict === "likely" && !e.backing?.moved)
     .sort((a, b) => b[1].backing.backing_db - a[1].backing.backing_db);
+  const possible = committed.filter(([, e]) => e.backing?.verdict === "possible" && !e.backing?.moved)
+    .sort((a, b) => !!b[1].backing.harmony - !!a[1].backing.harmony || b[1].backing.backing_db - a[1].backing.backing_db);
   const moved = committed.filter(([, e]) => e.backing?.moved).length;
   const toEditAgain = committed.filter(([source, e]) => e.backing?.moved && !stagedSources.has(source)).length;
   const committable = unflagged.filter(s => !s.again);
@@ -443,7 +449,7 @@ function renderBackingScan() {
     <p class="note">${p.running && p.job?.startsWith("prepare") ? `Preparing${p.job === "prepare-again" ? " to edit again" : ""}${p.current ? ` <b>${esc(p.current)}</b>` : ""}: ${p.done || 0} of ${p.total || 0} done
         (about 30 seconds each); they appear under “Backing vocals to review” on the left as they're ready.`
       : p.running ? `Checking${p.current ? ` <b>${esc(p.current)}</b>` : ""}: ${p.done || 0} of ${p.total || 0} done, ${p.likely || 0} likely so far.`
-      : `${checked.length} of ${committed.length} committed songs checked · ${likely.length} likely to have backing vocals · ${moved} moved.`}
+      : `${checked.length} of ${committed.length} committed songs checked · ${likely.length} likely to have backing vocals · ${possible.length} possible · ${moved} moved.`}
       ${p.error ? `<span class="warn">Stopped: ${esc(p.error)}</span>` : ""}
       ${!p.running && (p.failed || []).length ? `<span class="warn">Couldn't prepare: ${esc(p.failed.join("; "))}</span>` : ""}</p>
     ${staged.length ? `<p class="note">${staged.length} prepared split${staged.length === 1 ? "" : "s"} waiting under “Backing vocals to review”
@@ -455,6 +461,13 @@ function renderBackingScan() {
     ${likely.length ? `<details ${likely.length <= 30 ? "open" : ""}><summary style="text-transform:none;letter-spacing:0">Likely to have backing vocals (${likely.length}), most first</summary>
       <table style="margin-top:6px"><thead><tr><th>Song</th><th>Backing vs vocal track</th><th></th></tr></thead><tbody>
       ${likely.map(([source, e]) => `<tr><td>${esc(e.name)}${stagedSources.has(source) ? ` <small class="note">· prepared</small>` : ""}</td><td>${e.backing.backing_db} dB</td>
+        <td><button class="btn small" data-backing-open="${esc(source)}">Open</button></td></tr>`).join("")}
+      </tbody></table></details>` : ""}
+    ${possible.length ? `<details ${possible.length <= 30 ? "open" : ""}><summary style="text-transform:none;letter-spacing:0">Possibly have backing vocals (${possible.length}), charted harmonies first</summary>
+      <p class="note">These only just missed “likely”. Open one and choose “Prepare for review” to listen; they aren't included in “Prepare likely songs”.</p>
+      <table style="margin-top:6px"><thead><tr><th>Song</th><th>Backing vs vocal track</th><th>Charted harmony</th><th></th></tr></thead><tbody>
+      ${possible.map(([source, e]) => `<tr><td>${esc(e.name)}${stagedSources.has(source) ? ` <small class="note">· prepared</small>` : ""}</td><td>${e.backing.backing_db} dB</td>
+        <td>${e.backing.harmony ? `${e.backing.harmony} notes` : "–"}</td>
         <td><button class="btn small" data-backing-open="${esc(source)}">Open</button></td></tr>`).join("")}
       </tbody></table></details>` : ""}`;
   $("#backing-start").onclick = async () => { await api("backing/scan", {}); await refresh(); };
@@ -1075,7 +1088,10 @@ function newBackingCard(s) {
   return v ? `<div class="card"><b>This song likely has backing vocals</b>
     <p style="margin:4px 0 8px">A version with the lead in vocals.ogg and the backing vocals in song.ogg is prepared${leadFlagged(v) ? `, but <span class="warn">the lead may be missing in places</span>` : ""}.
       This page is the plain split, with all the singing in vocals.ogg.</p>
-    <button class="btn primary" id="open-backing">Listen to the lead/backing version</button></div>` : "";
+    <button class="btn primary" id="open-backing">Listen to the lead/backing version</button></div>`
+    : !s.variant_of && lib.state[s.source]?.backing?.verdict === "possible" ? `<div class="card"><b>This song possibly has backing vocals</b>
+    <p class="note" style="margin:4px 0 0">The check only just missed calling it likely. To hear them split from the lead, tick
+      “Backing vocals into song.ogg” below and build a variant.</p></div>` : "";
 }
 
 function editorCard(s) {

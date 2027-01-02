@@ -1311,6 +1311,9 @@ BACKING_FILES = ("vocals.ogg", "song.ogg")
 # matched full-song splits; songs well below it had at most faint harmonies or bleed.
 BACKING_LIKELY_DB = -10.0
 BACKING_LIKELY_SHARE = 0.3
+# "possible": just under that. The samples are the loudest parts, where the lead can drown out backing
+# vocals that show in a full split, so these are listed to listen to, never prepared on their own.
+BACKING_POSSIBLE_DB = -13.0
 _backing_scan = threading.Lock()
 _backing_stop = threading.Event()
 backing_progress = {}
@@ -1343,8 +1346,55 @@ def _vocals_key(song_dir):
 
 
 def backing_verdict(probe):
-    likely = probe["backing_db"] >= BACKING_LIKELY_DB or probe["backing_share"] >= BACKING_LIKELY_SHARE
-    return "likely" if likely else "unlikely"
+    if probe["backing_db"] >= BACKING_LIKELY_DB or probe["backing_share"] >= BACKING_LIKELY_SHARE:
+        return "likely"
+    return "possible" if probe["backing_db"] >= BACKING_POSSIBLE_DB else "unlikely"
+
+
+def _harmony(song_dir, known):
+    """{"harmony": notes charted in the second harmony part, "harmony_key": the chart they were read from}.
+    known: the song's earlier check; its chart is read again only when it changed."""
+    chart = stemsplit.chart_file(song_dir)
+    key = _chart_key(chart) if chart else None
+    if "harmony" in known and known.get("harmony_key") == key:
+        return {}
+    try:
+        mid = stemsplit.load_chart(song_dir)
+    except Exception:  # an unreadable chart only loses the hint
+        mid = None
+    notes = sum(m.type == "note_on" and m.velocity > 0 and 36 <= m.note <= 84
+                for t in (mid.tracks if mid else []) if t.name.strip().upper() == "HARM2" for m in t)
+    return {"harmony": notes, "harmony_key": key}
+
+
+def refresh_backing_verdicts(staging):
+    """Work out the verdicts of committed songs again from their saved scores, without the model, so songs
+    checked before "possible" existed are listed too. Songs that can't be split, or whose backing vocals
+    were already moved, are never "possible". Returns how many songs are."""
+    found, possible = {}, 0
+    for source, e in load_state(staging)["songs"].items():
+        b = e.get("backing") or {}
+        if e.get("status") != "committed" or b.get("moved") or "backing_db" not in b:
+            continue
+        new = {"verdict": backing_verdict(b)}
+        if new["verdict"] == "possible":
+            try:
+                song_dir, record, _ = _committed_folder(staging, source, e)
+                if record.get("backing"):
+                    raise ValueError("already moved")
+                new.update(_harmony(song_dir, b))
+                possible += 1
+            except (ValueError, OSError):
+                new["verdict"] = "unlikely"
+        if any(b.get(k) != v for k, v in new.items()):
+            found[source] = (b, new)
+    if found:
+        with edit_state(staging) as state:
+            for source, (before, new) in found.items():
+                e = state["songs"].get(source) or {}
+                if e.get("status") == "committed" and e.get("backing") == before:  # not changed meanwhile
+                    e["backing"].update(new)
+    return possible
 
 
 def scan_backing(staging, log=print):
@@ -1385,6 +1435,8 @@ def scan_backing(staging, log=print):
                 vocals, sr = stemsplit.read_audio(song_dir / "vocals.ogg")
                 probe = stemsplit.probe_backing(vocals, sr)
                 probe.update(key=key, verdict=backing_verdict(probe), checked=_now())
+                if probe["verdict"] == "possible":
+                    probe.update(_harmony(song_dir, {}))
                 backing_progress["likely"] += probe["verdict"] == "likely"
                 found[source] = probe
             except Exception as ex:  # one unreadable song shouldn't stop the scan
