@@ -7,7 +7,7 @@ State lives in staging/state.json, keyed by song folder path:
   committed  stems written into the song folder (song.<ext> backed up as song.<ext>.orig)
   skipped    reviewed and rejected; song folder untouched
   stems      opened on its own (see inspect_folder): it came with its own stems, including a
-             vocals.ogg, so only its vocals are charted here (or charted again)
+             vocals.ogg, so its vocals can be charted here and its backing vocals moved
 
 Committing writes stemsplit-commit.json into the song folder listing the files it added,
 so undo removes exactly those and restores the original song audio from the backup.
@@ -1074,8 +1074,8 @@ def _commit_resplit(staging, staged, m):
 
 #
 # Songs that came with their own stems (status "stems") work the same way, but were never
-# committed here: their record is VOCALS_RECORD, which holds only the vocals, so the commit
-# record's undo (which restores split audio) never applies to them.
+# committed here: their record is VOCALS_RECORD, which holds only the charted vocals and the moved
+# backing vocals, so the commit record's undo (which restores split audio) never applies to them.
 
 VOCALS_RECORD = "stemsplit-vocals.json"
 
@@ -1100,6 +1100,9 @@ def _read_record(song_dir, name=RECORD_NAME):
 
 
 def _write_record(song_dir, record, name=RECORD_NAME):
+    if name == VOCALS_RECORD and not record.get("vocals") and not record.get("backing"):
+        (Path(song_dir) / name).unlink(missing_ok=True)  # everything done here was taken back
+        return
     (Path(song_dir) / name).write_text(json.dumps(record, indent=2), encoding="utf-8")
 
 
@@ -1281,10 +1284,7 @@ def undo_vocals(staging, source):
     if not record["chart_backups"]:
         del record["chart_backups"]
     del record["vocals"]
-    if record_name == VOCALS_RECORD:  # it held only the vocals
-        (song_dir / VOCALS_RECORD).unlink()
-    else:
-        _write_record(song_dir, record)
+    _write_record(song_dir, record, record_name)
     charted = stemsplit.charted_from_mid(song_dir)  # its own chart is back: with a vocal part or not
     has_vocals = charted is not None and charted["vocals"] is True
     if finish:
@@ -1298,6 +1298,7 @@ def undo_vocals(staging, source):
 
 
 # ---------------------------------------------------------------- backing vocals in committed songs
+# Songs that came with their own stems (status "stems") work the same way, with VOCALS_RECORD as the record.
 # A committed song's vocals.ogg may hold backing vocals as well as the lead. The scan samples each
 # one with the lead/backing model (stemsplit.probe_backing); move_backing() then splits the whole
 # vocals.ogg, keeps the lead there and adds the backing vocals to song.ogg. The two files as they
@@ -1320,24 +1321,48 @@ backing_progress = {}
 
 
 def _committed_folder(staging, source, e=None):
-    """(song folder, commit record, state entry) of a committed song whose backing vocals can be moved."""
+    """(song folder, record, state entry) of a committed song, or one with its own stems, whose backing
+    vocals can be moved."""
     e = load_state(staging)["songs"].get(str(source), {}) if e is None else e
-    if e.get("status") != "committed":
+    own = e.get("status") == "stems"
+    if e.get("status") != "committed" and not own:
         raise ValueError("this song isn't committed")
     if e.get("kind") == "sng":
         raise ValueError("moving backing vocals isn't supported for .sng packages yet")
     song_dir = Path(e.get("folder") or source)  # CON songs live in the folder made from the CON
-    record = _read_record(song_dir)
-    if record is None:
+    record = _read_record(song_dir, _record_name(e))
+    if record is None and not own:
         raise ValueError(f"{song_dir.name} has no commit record")
-    ours = set(record.get("files", [])) | {record.get("replaced")}
+    record = record or {"note": "changed by yarg-stem-separator; the song came with its own stems"}
+    ours = _song_stems(song_dir, record, e)
     official = stemsplit.official_chart(song_dir)
     if official:
         raise ValueError(f"charted by {official}: its backing vocals aren't split")
     missing = [n for n in BACKING_FILES if n not in ours or not (song_dir / n).is_file()]
     if missing:
-        raise ValueError(f"{song_dir.name} has no {' or '.join(missing)} from its commit")
+        raise ValueError(f"{song_dir.name} has no {' or '.join(missing)}" + ("" if own else " from its commit"))
     return song_dir, record, e
+
+
+def _song_stems(song_dir, record, e):
+    """Names of the .ogg tracks that make up a song: from its commit, or all it came with."""
+    names = ({*stemsplit.existing_stems(song_dir), "song.ogg"} if e.get("status") == "stems"
+             else {*record.get("files", []), record.get("replaced")})
+    return {n for n in names if n and Path(n).name == n and n.lower().endswith(".ogg") and (song_dir / n).is_file()}
+
+
+def _own_stems_fields(song_dir, entry, packed):
+    """State fields of a song with its own stems: whether its backing vocals can be moved, and, if they
+    were moved before it was taken off the list, that they were."""
+    record = _read_record(song_dir, VOCALS_RECORD) or {}
+    fields = {"files": record.get("files", []),
+              "can_backing": (not packed and all((song_dir / n).is_file() for n in BACKING_FILES)
+                              and not stemsplit.official_chart(song_dir))}
+    moved = record.get("backing")
+    if moved and not ((entry or {}).get("backing") or {}).get("moved"):
+        fields["backing"] = {"moved": moved["moved"], "moved_db": moved.get("moved_db"),
+                             "edited": len(moved.get("edits") or []), "edits_kept": True}
+    return fields
 
 
 def _vocals_key(song_dir):
@@ -1502,13 +1527,15 @@ def stage_backing(staging, source, log=print, keep_loaded=False):
     (staged / "raw").mkdir(parents=True)
     try:
         log("reading the stems")
-        ours = set(record.get("files", [])) | {record.get("replaced")}
-        stems = sorted(n for n in ours if n and Path(n).name == n and n.lower().endswith(".ogg")
-                       and (song_dir / n).is_file())
-        audio = {}
+        stems = sorted(_song_stems(song_dir, record, e))
+        audio, rates = {}, set()
         for n in stems:
             audio[Path(n).stem], sr = stemsplit.read_audio(src.get(n, song_dir / n))
-        frames, channels = len(audio["song"]), audio["song"].shape[1]
+            rates.add(sr)
+        if len(rates) > 1:
+            raise ValueError(f"the stems in {song_dir.name} have different sample rates")
+        # A song's own stems can differ in length and channels: nothing may be cut off.
+        frames, channels = max(map(len, audio.values())), max(x.shape[1] for x in audio.values())
         audio = {k: stemsplit.fit_length(v, frames, channels) for k, v in audio.items()}
         mix = sum(audio.values())
         log("splitting lead and backing vocals")
@@ -1653,8 +1680,9 @@ def apply_backing_edits(staged, m):
     if before != staged / BEFORE_SONG and (m.get("again") or _sha1(before) != m["sha1"]["song.ogg"]):
         raise ValueError("song.ogg changed since this was prepared; discard it and prepare it again")
     song, sr = stemsplit.read_audio(before)
-    frames, channels = len(song), song.shape[1]
-    lead = stemsplit.fit_length(stemsplit.read_audio(raw / f"{stemsplit.LEAD}.ogg")[0], frames, channels)
+    lead = stemsplit.read_audio(raw / f"{stemsplit.LEAD}.ogg")[0]
+    frames, channels = max(len(song), len(lead)), max(song.shape[1], lead.shape[1])
+    song, lead = (stemsplit.fit_length(x, frames, channels) for x in (song, lead))
     back = stemsplit.fit_length(stemsplit.read_audio(raw / f"{stemsplit.BACKING}.ogg")[0], frames, channels)
     a, b = edit_curves(m.get("edits") or [], frames, sr)
     stemsplit.write_ogg(staged / "vocals.ogg", lead * a + back * b, sr)
@@ -1711,9 +1739,9 @@ def commit_backing(staging, folder):
     for name in tmp:
         os.replace(song_dir / (name + TMP_SUFFIX), song_dir / name)
     record["backing"] = {**(record.get("backing") or {}), "moved": _now(), "model": m.get("backing_model"),
-                         "backups": backups, "edits": m.get("edits") or []}
+                         "moved_db": m.get("backing_db"), "backups": backups, "edits": m.get("edits") or []}
     record["files"] = record.get("files", []) + [b for b in backups.values() if b not in record.get("files", [])]
-    _write_record(song_dir, record)
+    _write_record(song_dir, record, _record_name(e))
     with edit_state(staging) as state:
         entry = state["songs"].get(str(source))
         if entry:
@@ -1749,7 +1777,7 @@ def move_backing(staging, source, log=print):
     """Split a committed song's vocals.ogg and commit it straight away (no review)."""
     if _backing_scan.locked():
         raise ValueError("a backing-vocals job is running; stop it or let it finish first")
-    if (_read_record(_committed_folder(staging, source)[0]) or {}).get("backing"):
+    if _committed_folder(staging, source)[1].get("backing"):
         raise ValueError("the backing vocals were already moved for this song")
     return commit_backing(staging, stage_backing(staging, source, log))
 
@@ -1797,7 +1825,7 @@ def prepare_backing(staging, log=print, again=False):
 
 
 def prepare_one_backing(staging, source, log=print):
-    """Stage a backing-vocals split for one committed song (again, if its backing was moved)."""
+    """Stage a backing-vocals split for one committed song or song with its own stems (again, if its backing was moved)."""
     if not _backing_scan.acquire(blocking=False):
         raise ValueError("a backing-vocals job is running; stop it or let it finish first")
     try:
@@ -1825,7 +1853,7 @@ def undo_backing(staging, source):
     """Put a committed song's vocals.ogg and song.ogg back as they were before move_backing()."""
     e = load_state(staging)["songs"].get(str(source), {})
     song_dir = Path(e.get("folder") or source)
-    record = _read_record(song_dir) or {}
+    record = _read_record(song_dir, _record_name(e)) or {}
     moved = record.get("backing")
     if not moved:
         raise ValueError("the backing vocals weren't moved for this song")
@@ -1837,7 +1865,7 @@ def undo_backing(staging, source):
         os.replace(song_dir / bak, song_dir / name)
     record["files"] = [f for f in record.get("files", []) if f not in backups.values()]
     del record["backing"]
-    _write_record(song_dir, record)
+    _write_record(song_dir, record, _record_name(e))
     with edit_state(staging) as state:
         entry = state["songs"].get(str(source))
         if entry:
@@ -1880,10 +1908,11 @@ def inspect_folder(staging, path):
     Returns {"source", "name", "action", "message"}; action is
       "split"   it has a single song audio file and no stems: it can be split now
       "vocals"  it has stems with a vocals track but no vocal part: its vocals can be charted
-                from that track (status "stems"); its audio files are never changed
+                from that track (status "stems")
       "retry"   its stems and vocals were done already (here or not): "retry" says which can be
                 done again, {"split": its stems can be split again (committed here), "vocals": its
-                vocals can be charted again from its vocals track}
+                vocals can be charted again from its vocals track, "backing": it came with its own
+                stems, and its backing vocals can be split from the lead}
       "open"    it's already tracked here (being reviewed, ...): open its page
       "none"    nothing to do, with the reason"""
     info = _inspect_folder(staging, path)
@@ -1979,19 +2008,21 @@ def _inspect_folder(staging, path):
                 + (f" Its vocals can be charted again from {vocals_track.name}." + again if retry["vocals"] else "")}
 
     if stems:
-        own = (f"It came with its own stems ({', '.join(stems)}), so there's no split of this program's to do "
-               "again; they stay as they are.")
+        own = f"It came with its own stems ({', '.join(stems)}), so there's no split of this program's to do again."
+        fields = _own_stems_fields(song_dir, entry, bool(tag))
+        backing = (" Its backing vocals can be split from the lead and moved from vocals.ogg into song.ogg."
+                   if fields["can_backing"] else "")
         vocal_record = _read_record(song_dir, VOCALS_RECORD)
         if status == "stems" and vocals_staged:
             return {**out, "action": "open", "message": "Its vocals are charted and waiting for you to commit them."}
         if vocal_record and vocal_record.get("vocals"):
             with edit_state(staging) as state:
                 set_song(state, source, status="stems", needs_vocals=False, vocals_added=True, revocal=has_vocals_track,
-                         files=vocal_record.get("files", []), **tag)
+                         **fields, **tag)
             if not has_vocals_track:
                 return {**out, "action": "open", "message": "Its vocals were charted here earlier."}
-            return {**out, "action": "retry", "retry": {"split": False, "vocals": True},
-                    "message": f"Its vocals were charted here earlier. {own} Its vocals can be charted again from "
+            return {**out, "action": "retry", "retry": {"split": False, "vocals": True, "backing": fields["can_backing"]},
+                    "message": f"Its vocals were charted here earlier. {own}{backing} Its vocals can be charted again from "
                                f"{vocals_track.name}." + again + in_sng}
         if chart is None:
             return {**out, "action": "none", "message": f"It already has stems ({', '.join(stems)}) but no notes.mid "
@@ -1999,9 +2030,9 @@ def _inspect_folder(staging, path):
         if has_vocal_part and has_vocals_track:
             with edit_state(staging) as state:
                 set_song(state, source, status="stems", needs_vocals=False, vocals_added=False, revocal=True,
-                         vocals_checked=_chart_key(chart), chart_file=chart.name, **tag)
-            return {**out, "action": "retry", "retry": {"split": False, "vocals": True},
-                    "message": f"Its chart already has vocals. {own} Its vocals can be charted again from "
+                         vocals_checked=_chart_key(chart), chart_file=chart.name, **fields, **tag)
+            return {**out, "action": "retry", "retry": {"split": False, "vocals": True, "backing": fields["can_backing"]},
+                    "message": f"Its chart already has vocals. {own}{backing} Its vocals can be charted again from "
                                f"{vocals_track.name}." + again + in_sng}
         if not no_vocal_part:
             return {**out, "action": "none", "message": f"Nothing to do: it already has stems ({', '.join(stems)}) "
@@ -2011,9 +2042,9 @@ def _inspect_folder(staging, path):
                     "to chart the vocals from, and songs that already have stems aren't split again."}
         with edit_state(staging) as state:
             set_song(state, source, status="stems", needs_vocals=True, vocals_added=False,
-                     vocals_checked=_chart_key(chart), chart_file=chart.name, **tag)
+                     vocals_checked=_chart_key(chart), chart_file=chart.name, **fields, **tag)
         return {**out, "action": "vocals", "message": f"It has its own stems ({', '.join(stems)}), but no vocal part "
-                f"is charted. Its vocals can be charted from {vocals_track.name}; the audio files stay as they are." + in_sng}
+                f"is charted. Its vocals can be charted from {vocals_track.name}; that leaves the audio files as they are." + backing + in_sng}
 
     if audio is None:
         return {**out, "action": "none", "message": "It has a chart but no song audio (song.ogg, .opus, .mp3 or .wav)."}
@@ -2044,7 +2075,7 @@ def split_folder(staging, path, model=stemsplit.DEFAULT_MODEL, auto_variants=Tru
 
 def forget(staging, source):
     """Stop listing a song opened on its own (status "stems"). Its folder isn't touched: vocals committed to it
-    stay, with their record, so opening it again finds them."""
+    and backing vocals moved stay, with their record, so opening it again finds them."""
     entry = load_state(staging)["songs"].get(str(source), {})
     if entry.get("status") != "stems":
         raise ValueError("only songs opened on their own can be removed from the list")

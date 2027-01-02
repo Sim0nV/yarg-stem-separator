@@ -161,7 +161,7 @@ function renderNav() {
   const split = allSplit.filter(e => !newBacking.includes(e));
   const flagged = split.filter(e => (e.flags || []).length), clean = split.filter(e => !(e.flags || []).length);
   const committed = by("committed"), skipped = by("skipped"), failed = by("failed"), pending = by("pending");
-  const opened = by("stems"), ownDone = opened.filter(e => e.vocals_added && !draftFor(e.source));
+  const opened = by("stems"), ownDone = opened.filter(e => (e.vocals_added || (e.backing?.moved && !e.needs_vocals)) && !draftFor(e.source));
   const ownStems = opened.filter(e => !ownDone.includes(e));
   const benches = lib.songs.filter(s => s.kind === "bench");
   const backingStaged = backingQueue();
@@ -191,15 +191,15 @@ function renderNav() {
     section("Ready to review", clean.length, songButtons(clean)) +
     section("Committed: vocals to chart", vocalsTodo.length, simple(vocalsTodo, e => draftFor(e.source)
       ? "♪ vocals charted, waiting for you to commit" : `<span class="warn">♪ has vocals.ogg, no vocal part</span>`)) +
-    section("Opened folders: vocals to chart", ownStems.length, simple(ownStems, e => draftFor(e.source) ? "♪ vocals charted, waiting for you to commit"
-      : e.revocal ? "♪ chart has vocals, can chart again" : `<span class="warn">♪ has vocals.ogg, no vocal part</span>`)) +
+    section("Opened folders", ownStems.length, simple(ownStems, e => draftFor(e.source) ? "♪ vocals charted, waiting for you to commit"
+      : e.revocal ? (e.can_backing ? "came with its own stems" : "♪ chart has vocals, can chart again") : `<span class="warn">♪ has vocals.ogg, no vocal part</span>`)) +
     section("Backing vocals to review", backingStaged.length, backingStaged.map(b => navButton(`folder:${b.folder}`, backingName(b),
       (b.again ? "↺ committed before · " : b.kind === "split" ? "new song · " : "") + ((b.edits || []).length ? `✎ ${b.edits.length} edit${b.edits.length === 1 ? "" : "s"}`
       : leadFlagged(b) ? `<span class="warn">⚠ lead may be missing in places</span>` : `backing vocals ${b.backing_db} dB vs the vocal track`)) +
       (b.kind === "split" ? songButtons([{ ...lib.state[b.source], source: b.source }], b.folder) : "")).join("")) +
     section("Failed", failed.length, simple(failed, e => `<span class="warn">${esc(e.error || "")}</span>`)) +
     section("Committed", committed.length, simple(committed, e => esc(e.variant || "") + backingNote(e)), false) +
-    section("Opened folders: done", ownDone.length, simple(ownDone, () => "♪ vocals charted"), false) +
+    section("Opened folders: done", ownDone.length, simple(ownDone, e => [e.vocals_added && "♪ vocals charted", e.backing?.moved && "backing vocals in song.ogg"].filter(Boolean).join(" · ")), false) +
     section("Skipped", skipped.length, simple(skipped, () => ""), false) +
     section("Waiting to split", pending.length, pending.map(e => `<div class="plain">${esc(e.name)}</div>`).join(""), false) +
     section("Accuracy tests", benches.length, benches.map(b => navButton(`folder:${b.folder}`, `🧪 ${b.song}`, kept(b))).join(""), false) +
@@ -312,15 +312,15 @@ function renderEntry(source, e) {
     skipped: `<p>Skipped. The song folder was not changed.</p><button class="btn" id="act">Un-skip (split again on the next queue run)</button>`,
     failed: `<p class="warn">Splitting failed: ${esc(e.error || "")}</p><button class="btn" id="act">Retry on the next queue run</button>`,
     pending: `<p>Waiting to be split. Run the queue command to process it.</p>`,
-    stems: `<p>This song came with its own stems; they're left exactly as they are. Only its chart gets the vocals.</p>
+    stems: `<p>This song came with its own stems. Charting its vocals changes only the chart${e.can_backing ? "; moving its backing vocals changes only vocals.ogg and song.ogg, and can be undone" : ""}.</p>
       <button class="btn" id="act">Remove from this list</button>
-      <p class="note">Removes it from the list on the left (and any vocal chart waiting to be committed).
-        ${e.vocals_added ? "The song keeps its charted vocals; open it again to change them or take them out." : "The song folder isn't touched."}</p>`,
+      <p class="note">Removes it from the list on the left (and anything waiting to be committed for it).
+        ${e.vocals_added || e.backing?.moved ? "The song keeps what was committed to it; open it again to change that or take it back." : "The song folder isn't touched."}</p>`,
   };
   $("#main").innerHTML = `<h2>${esc(e.name)}</h2><div class="meta">${esc(source)}</div><div class="card">${actions[e.status] || ""}
-    <div class="status-msg" id="msg"></div></div>${["committed", "stems"].includes(e.status) ? committedChartCard(source, e) + committedVocalsCard(source, e) : ""}${e.status === "committed" ? backingCard(e, source) : ""}`;
+    <div class="status-msg" id="msg"></div></div>${["committed", "stems"].includes(e.status) ? committedChartCard(source, e) + committedVocalsCard(source, e) : ""}${e.status === "committed" || e.can_backing ? backingCard(e, source) : ""}`;
   if (["committed", "stems"].includes(e.status)) wireVocals({ source, kind: "committed" });
-  if (e.status === "committed") wireBacking(source, e);
+  if (e.status === "committed" || e.can_backing) wireBacking(source, e);
   const resplit = $("#resplit");
   if (resplit) resplit.onclick = async () => {
     resplit.disabled = true;
@@ -378,6 +378,7 @@ function backingCard(e, source) {
          (about ${esc(String(-b.backing_db))} dB below the whole vocal track in the loudest sung parts)${b.harmony ? `, and the chart has a second harmony part (${b.harmony} notes)` : ""}.
          Prepare it for review to hear what would move.</p>`
     : b.verdict ? `<p class="note" style="margin:4px 0 8px">The check found little backing vocals in vocals.ogg (about ${esc(String(-b.backing_db))} dB below the whole vocal track).</p>`
+    : e.status === "stems" ? `<p style="margin:4px 0 8px">If its vocals.ogg has backing vocals as well as the lead, they can be split and moved into song.ogg.</p>`
     : `<p class="note" style="margin:4px 0 8px">Not checked for backing vocals yet (Library &amp; splitting → Backing vocals).</p>`;
   if (prepared) return `<div class="card"><b>Backing vocals</b>${found}
     <p style="margin:4px 0 8px">A lead/backing split is prepared for review.</p>
@@ -387,8 +388,8 @@ function backingCard(e, source) {
     <button class="btn" id="backing-move">Move backing vocals into song.ogg</button>
     <p class="note">Prepare for review splits it (about 30 seconds) for the review screen, where you can listen and edit which parts are lead or backing
       before committing. Move splits vocals.ogg into lead and backing vocals (about a minute). vocals.ogg keeps the lead, the backing vocals move to song.ogg,
-      so they keep playing when you miss. Doubled leads and close harmonies don't always split cleanly. The current files are kept, so you can put them back,
-      and undoing the commit removes everything as before.</p><div class="status-msg" id="backing-msg"></div></div>`;
+      so they keep playing when you miss. Doubled leads and close harmonies don't always split cleanly. The current files are kept, so you can put them back${e.status === "stems" ? "" : `,
+      and undoing the commit removes everything as before`}.</p><div class="status-msg" id="backing-msg"></div></div>`;
 }
 
 function wireBacking(source, e) {
@@ -558,8 +559,8 @@ function decideCard(s, added, songFolder) {
       <h3>Decide</h3>
       <div class="row"><button class="btn primary" id="commit">Commit: backing vocals into song.ogg</button><button class="btn" id="skip">Discard</button></div>
       <p class="note">Commit replaces vocals.ogg (lead only) and song.ogg (with the backing vocals) in <b>${esc(songFolder)}</b>,
-        keeping the current ones as <code>vocals.ogg.prebacking</code> and <code>song.ogg.prebacking</code>. You can put them back from the song's page,
-        and undoing the song's whole commit removes everything as before. Discard leaves the song folder as it is.</p>
+        keeping the current ones as <code>vocals.ogg.prebacking</code> and <code>song.ogg.prebacking</code>. You can put them back from the song's page${lib.state[s.source]?.status === "stems" ? "" : `,
+        and undoing the song's whole commit removes everything as before`}. Discard leaves the song folder as it is.</p>
       <div class="status-msg" id="decide-msg"></div>
     </div>`;
   }
@@ -616,7 +617,7 @@ function render() {
   $("#main").innerHTML = `
     <h2>${esc(s.song)}</h2>
     <div class="meta">${isBacking && s.again ? `Backing vocals moved earlier · split again from the kept originals${(s.edits || []).length ? ", with the edits you committed" : ""}, to edit again`
-      : isBacking ? "Committed earlier · its vocals.ogg split into lead and backing vocals, waiting for you to commit or discard it"
+      : isBacking ? `${lib.state[s.source]?.status === "stems" ? "Has its own stems" : "Committed earlier"} · its vocals.ogg split into lead and backing vocals, waiting for you to commit or discard it`
       : isDraft ? `${lib.state[s.source]?.status === "stems" ? "Has its own stems" : "Committed earlier"} · vocals charted from its vocals.ogg, waiting for you to commit the chart`
       : `${esc(s.model)} · split in ${s.seconds}s${isBench ? " · accuracy test: mix of the song's real stems" : ""}`}</div>
     ${flags.length ? `<div class="card flags"><b>Worth a closer listen</b><ul>${flags.map(f => `<li>${esc(f)}</li>`).join("")}</ul>
@@ -1524,11 +1525,13 @@ async function renderOpen(info = null) {
     open: `<button class="btn primary" id="open-go">Go to this song</button>`,
     retry: (info?.retry?.split ? `<button class="btn primary" id="open-resplit">Split the stems again</button>` : "") +
       (info?.retry?.vocals ? `<button class="btn primary" id="open-revocal" ${lib.vocals?.ok ? "" : "disabled"}>Chart the vocals again…</button>` : "") +
+      (info?.retry?.backing ? `<button class="btn primary" id="open-backing-split">Split lead and backing vocals…</button>` : "") +
       `<button class="btn" id="open-go">Go to this song</button>` }[info?.action] || "";
   $("#main").innerHTML = `
     <h2>Open a song folder</h2>
     <div class="meta">For one song, wherever it is (a song folder or a .sng file): it's split if it hasn't been, or, if it came with
-      its own stems including a vocals track but has no vocal part, its vocals can be charted from that track without changing its stems.
+      its own stems including a vocals track but has no vocal part, its vocals can be charted from that track without changing its stems. If it came with its own stems, its backing vocals can also be
+      split from the lead and moved into song.ogg.
       A song that's already split and charted can have its stems split again or its vocals charted again.</div>
     <div class="card">
       <div class="row"><input type="text" id="open-input" placeholder="Paste a song folder or .sng path" value="${esc(info?.source || "")}">
@@ -1573,6 +1576,8 @@ async function renderOpen(info = null) {
   };
   const revocal = $("#open-revocal");
   if (revocal) revocal.onclick = () => { selectByKey(`song:${info.source}`); $("#lyrics-show")?.click(); };
+  const split = $("#open-backing-split");
+  if (split) split.onclick = () => { selectByKey(`song:${info.source}`); $("#backing-prepare-one, #backing-undo, [data-backing-review]")?.scrollIntoView({ block: "center" }); };
   const go = $("#open-go");
   if (!go) return;
   if (info.action === "vocals" && !lib.vocals?.ok) go.disabled = true;
